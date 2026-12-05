@@ -366,6 +366,74 @@ local kobalt = {}
 local GEN = shared.__kobaltGen
 local function alive() return GEN == shared.__kobaltGen end
 
+-- ── Ballistics chokepoint ────────────────────────────────────────────────────
+-- WeaponClientService.fireOne calls Ballistics.elevate then Ballistics.cone exactly once each per
+-- shot, and cone's result is both what WeaponFire sends the server and what the client's own bullet
+-- simulation walks to produce WeaponHit claims. Redirecting here is therefore the only way to make
+-- the server and the client agree on where the bullet went.
+--
+-- One owner, because two modules need these: GunMods (No Spread / No Drop) and SilentAim (aim
+-- redirect). Both used to assign Ballistics.cone directly, so whichever applied last silently
+-- removed the other's hook. They now set the fields below and this installs a single chain.
+do
+	-- No cloneref on the path to a module we hook: require caches per instance, and a reference
+	-- the game would not resolve to could hand back a second copy that nothing else reads.
+	local okBallistics, ballistics = pcall(function()
+		return require(game:GetService('ReplicatedStorage').RELOCATED_MODULES.Systems.Gameplay.WeaponSystem.SystemPackage.Ballistics)
+	end)
+	kobalt.ballistics = okBallistics and ballistics or nil
+
+	if kobalt.ballistics then
+		-- Stock copies survive reinjection: re-requiring returns the already-hooked table.
+		local store = shared.__kobaltBallisticsOriginals
+		if not store then
+			store = {
+				cone = ballistics.cone,
+				elevate = ballistics.elevate,
+				position = ballistics.position
+			}
+			shared.__kobaltBallisticsOriginals = store
+		end
+		kobalt.ballisticsOriginal = store
+
+		-- Set by the modules. aimSolve(dir) returns a replacement direction, or nil to leave the
+		-- shot alone. noSpread / noDrop are plain flags.
+		kobalt.aimSolve = nil
+		kobalt.noSpread = false
+		kobalt.noDrop = false
+
+		local pending
+
+		ballistics.elevate = function(dir, angle)
+			pending = nil
+			if alive() and kobalt.aimSolve then
+				local ok, solved = pcall(kobalt.aimSolve, dir)
+				pending = ok and solved or nil
+			end
+			-- A redirect already solves drop for the real distance, so the zeroing tilt would
+			-- double-count it; No Drop removes gravity outright.
+			if pending or (alive() and kobalt.noDrop) then return dir end
+			return store.elevate(dir, angle)
+		end
+
+		ballistics.cone = function(dir, spread, rng)
+			local redirect = pending
+			pending = nil
+			if redirect then return redirect end
+			if alive() and kobalt.noSpread then return dir end
+			return store.cone(dir, spread, rng)
+		end
+
+		ballistics.position = function(origin, dir, v0, drag, t)
+			if not (alive() and kobalt.noDrop) then
+				return store.position(origin, dir, v0, drag, t)
+			end
+			local drop = store.position(origin, Vector3.zero, v0, drag, t) - origin
+			return store.position(origin, dir, v0, drag, t) - drop
+		end
+	end
+end
+
 local vapeEvents = setmetatable({}, {
 	__index = function(self, index)
 		self[index] = Instance.new('BindableEvent')
@@ -451,13 +519,9 @@ end)
 
 local store = shared.__kobaltGunOriginals or {}
 shared.__kobaltGunOriginals = store
-if loaded and not store.ballistics then
-	store.ballistics = {cone = Ballistics.cone, position = Ballistics.position, elevate = Ballistics.elevate}
-end
 if CameraService and not store.camera then
 	store.camera = {addRecoil = CameraService.addRecoil, kick = CameraService.kick, shake = CameraService.shake}
 end
-local original = store.ballistics or {}
 local cameraOriginal = store.camera or {}
 local STAT_KEYS = {'recoil', 'aimPunch', 'v0', 'drag', 'sway', 'equipTime', 'adsTime', 'tbs', 'tbsByMode'}
 local savedStats = {}
@@ -559,17 +623,10 @@ if store.statsGet then
 end
 
 local function applyFunctions()
-	Ballistics.cone = flags.spread and function(dir) return dir end or original.cone
-	if flags.drop then
-		Ballistics.position = function(origin, dir, v0, drag, t)
-			local drop = original.position(origin, Vector3.zero, v0, drag, t) - origin
-			return original.position(origin, dir, v0, drag, t) - drop
-		end
-		Ballistics.elevate = function(dir) return dir end
-	else
-		Ballistics.position = original.position
-		Ballistics.elevate = original.elevate
-	end
+	-- base.lua owns Ballistics.cone/elevate/position; assigning them here would drop SilentAim's
+	-- aim redirect, which shares the same chokepoint.
+	kobalt.noSpread = flags.spread
+	kobalt.noDrop = flags.drop
 	if CameraService then
 		CameraService.addRecoil = flags.recoil and noop or cameraOriginal.addRecoil
 		CameraService.kick = flags.recoil and noop or cameraOriginal.kick
@@ -651,37 +708,55 @@ end
 
 -- ===== Combat/SilentAim.lua =====
 do
-local SilentAim
-local Target
-local Range
-local MaxAngle
-local HitChance
-local Wallbang
-local AimTorso
-local OriginShift
-local Visualizer
-local VisualColor
-local FovCircle
-local FovColor
-local Debug
-local namecallHook
-local rollUntil = 0
-local rollPass = false
+--[[
+	SilentAim.
+
+	Why this hooks ballistics and not a raycast. WeaponClientService.fireOne builds a shot like this:
+
+		origin  = FPP and camPos + camDir * 0.3, or the muzzle attachment in third person
+		dir     = Ballistics.elevate(camDir, zeroAngle)
+		dir     = Ballistics.cone(dir, currentSpread(), rng)
+		WeaponFire:FireServer{shotId, origin, dir, t, ...}
+		-- and separately, the client walks that same origin/dir and fires WeaponHit claims
+
+	Two things follow. First, the camera raycast at WeaponClientService:1363 only exists to pick a
+	muzzle direction in third person -- in first person it never runs at all, which is why hooking
+	it did nothing. Second, the server re-simulates the shot from the origin/dir it was sent and
+	has its own Ballistics (see RE/kobalt/ANTICHEAT.md section 2.2), so a hit claim only lands if
+	the fired direction genuinely points at the target. Moving the ray's origin could never work.
+
+	Ballistics.cone is the one value both paths read, so that is where the direction is replaced.
+	base.lua owns the hook because GunMods needs the same functions. Aim itself is unvalidated
+	(ANTICHEAT.md section 6: "Silent aim produces zero strikes because no aim validator exists"),
+	so the redirect is free -- what is not free is an inconsistent claim, which is exactly what the
+	old origin-shift produced.
+]]
+
+-- No cloneref: require caches per instance, and Hitbox is hooked, so this has to resolve to the
+-- same module object WeaponClientService already holds.
+local relocated = game:GetService('ReplicatedStorage').RELOCATED_MODULES.Systems
+local weaponPackage = relocated.Gameplay.WeaponSystem.SystemPackage
+
+local weaponService, cameraService, hitbox
+pcall(function() weaponService = require(weaponPackage.WeaponClientService) end)
+pcall(function() cameraService = require(relocated.Presentation.CameraSystem.SystemPackage.CameraClientService) end)
+pcall(function() hitbox = require(weaponPackage.Hitbox) end)
+
+local ballistics = kobalt.ballistics
 
 local FALLBACK_SPEED = 2222
-local SHIFT = 2
-local AIM_RAY_MIN = 2000
+local SilentAim, Target, Range, MaxAngle, HitChance, Wallbang, AimPart, VisibleOnly
+local FovCircle, FovColor, Marker, MarkerColor, Debug
 
-local weaponService
-pcall(function()
-	weaponService = require(cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES.Systems.Gameplay.WeaponSystem.SystemPackage.WeaponClientService)
-end)
+local currentTarget, currentPoint
+local rollUntil, rollPass = 0, false
 
-local function bulletSpeed()
-	local stats = weaponService and weaponService.getStats()
-	local v0 = stats and stats.v0
-	return type(v0) == 'number' and v0 > 1 and v0 or FALLBACK_SPEED
-end
+-- A Default = true toggle runs its Function during creation, before the local it is being
+-- assigned to exists, and before any option declared after it exists at all. Nothing that reads
+-- an option may run until the module is fully built; the last line of the file flips this.
+local optionsReady = false
+
+-- ── Target selection ─────────────────────────────────────────────────────────
 
 local function isEnemy(ent)
 	if not ent.Character then return false end
@@ -694,27 +769,35 @@ local function isEnemy(ent)
 	return theirTeam ~= myTeam
 end
 
-local function targetPart(ent)
-	if AimTorso and AimTorso.Enabled then
-		local torso = ent.Character and ent.Character:FindFirstChild('Torso')
-		if torso then return torso end
+local function aimPart(ent)
+	local part = AimPart.Value
+	if part == 'Torso' then
+		return (ent.Character and ent.Character:FindFirstChild('Torso')) or ent.RootPart or ent.Head
+	elseif part == 'Root' then
+		return ent.RootPart or ent.Head
 	end
-	return ent.Head
+	return ent.Head or ent.RootPart
 end
 
-local function leadPosition(ent, origin, part)
-	local pos = part.Position
-	local velocity = ent.RootPart.AssemblyLinearVelocity
-	local flight = (pos - origin).Magnitude / bulletSpeed()
-	return pos + velocity * flight
+local visionParams = RaycastParams.new()
+visionParams.FilterType = Enum.RaycastFilterType.Exclude
+
+local function canSee(origin, part)
+	local char = lplr.Character
+	visionParams.FilterDescendantsInstances = {char, part.Parent, workspace.CurrentCamera}
+	local offset = part.Position - origin
+	if offset.Magnitude < 0.01 then return true end
+	return workspace:Raycast(origin, offset, visionParams) == nil
 end
 
--- Scans every enemy in any direction. Score is the angle from the aim direction, so the
--- target nearest the crosshair wins; MaxAngle 360 means no direction is excluded.
-local function scan(origin, aimDir)
+-- Scores by angle from the aim direction, so the enemy nearest the crosshair wins. Max Angle 360
+-- means no direction is excluded; anything less is a cone around where you are already looking.
+local function pickTarget(origin, aimDir)
 	local limit = math.rad(MaxAngle.Value / 2)
 	local range = Range.Value
+	local wantVisible = VisibleOnly.Enabled
 	local best, bestAngle
+
 	for _, ent in entitylib.List do
 		if ent.Character == lplr.Character then continue end
 		if not ent.Head or not ent.RootPart then continue end
@@ -722,19 +805,28 @@ local function scan(origin, aimDir)
 		if ent.NPC and not Target.NPCs.Enabled then continue end
 		if ent.Player and not Target.Players.Enabled then continue end
 		if not isEnemy(ent) then continue end
-		local part = targetPart(ent)
+
+		local part = aimPart(ent)
 		if not part then continue end
 		local offset = part.Position - origin
 		local dist = offset.Magnitude
 		if dist < 0.5 or dist > range then continue end
+
 		local angle = math.acos(math.clamp(aimDir:Dot(offset / dist), -1, 1))
-		if angle <= limit and (not bestAngle or angle < bestAngle) then
-			best, bestAngle = ent, angle
-		end
+		if angle > limit then continue end
+		if bestAngle and angle >= bestAngle then continue end
+		-- Wallbang makes walls irrelevant, so only pay for the vision ray when it can change
+		-- the answer, and only for the candidate that is already winning.
+		if wantVisible and not (Wallbang.Enabled or canSee(origin, part)) then continue end
+
+		best, bestAngle = ent, angle
 	end
+
 	return best
 end
 
+-- Rerolled on a timer rather than per shot so a burst is all-hit or all-miss, which looks like
+-- aim rather than like a filter.
 local function rollPassed()
 	local now = os.clock()
 	if now >= rollUntil then
@@ -744,8 +836,125 @@ local function rollPassed()
 	return rollPass
 end
 
+-- ── Shot origin ──────────────────────────────────────────────────────────────
+-- Mirrors WeaponClientService.fireOne:1305-1397. The solved direction is only correct if it is
+-- solved from the same point the game is about to tell the server the bullet left.
+
+local muzzleParams = RaycastParams.new()
+muzzleParams.FilterType = Enum.RaycastFilterType.Exclude
+
+local function firstPerson()
+	if not cameraService then return false end
+	local ok, mode = pcall(cameraService.getMode)
+	mode = ok and mode or 'TPP'
+	if mode ~= 'ADS' and mode ~= 'FPP' then return false end
+	local okAlpha, alpha = pcall(cameraService.getEyeAlpha)
+	if not okAlpha or type(alpha) ~= 'number' then return true end
+	return alpha >= 0.97
+end
+
+local function muzzleAttachment(char)
+	local arm = char:FindFirstChild('Right Arm')
+	local root = arm and arm:FindFirstChild('RootPart')
+	local weapon = root and root:IsA('Motor6D') and root.Part1
+	if not weapon then return nil end
+	return weapon:FindFirstChild('MuzzleTip') or weapon:FindFirstChild('Muzzle')
+end
+
+local function shotOrigin(camPos, camDir)
+	local char = lplr.Character
+	if not char or not char.Parent then return camPos end
+	if firstPerson() then
+		return camPos + camDir * 0.3
+	end
+	local head = char:FindFirstChild('Head')
+	local muzzle = muzzleAttachment(char)
+	local origin = (muzzle and muzzle.WorldPosition) or (head and head.Position) or camPos
+	-- The game falls back to the head when the muzzle is behind cover, so a third-person shot
+	-- cannot be fired out of a wall.
+	if muzzle and head then
+		muzzleParams.FilterDescendantsInstances = {char, workspace.CurrentCamera}
+		if workspace:Raycast(head.Position, origin - head.Position, muzzleParams) then
+			origin = head.Position
+		end
+	end
+	return origin
+end
+
+-- ── Solver ───────────────────────────────────────────────────────────────────
+
+local function weaponStats()
+	if not weaponService then return nil end
+	local ok, stats = pcall(weaponService.getStats)
+	return ok and type(stats) == 'table' and stats or nil
+end
+
+-- Uses the game's own intercept/aimDir so the solution matches the simulation the server runs on
+-- the other side. intercept walks the target's velocity forward to the impact time; aimDir raises
+-- the barrel by however much the round drops over that flight.
+local function solveDirection(origin, part, ent, stats)
+	local v0 = (stats and type(stats.v0) == 'number' and stats.v0 > 1) and stats.v0 or FALLBACK_SPEED
+	local drag = (stats and type(stats.drag) == 'number') and stats.drag or 0
+	local point = part.Position
+
+	if ballistics and ballistics.intercept then
+		local velocity = ent.RootPart and ent.RootPart.AssemblyLinearVelocity or Vector3.zero
+		local ok, lead = pcall(ballistics.intercept, origin, point, velocity, v0, drag)
+		if ok and typeof(lead) == 'Vector3' then point = lead end
+	end
+
+	-- No Drop zeroes gravity in the simulation, so compensating for it would miss high.
+	if ballistics and ballistics.aimDir and not kobalt.noDrop then
+		local ok, dir = pcall(ballistics.aimDir, origin, point, v0, drag)
+		if ok and typeof(dir) == 'Vector3' and dir.Magnitude > 0.0001 then
+			return dir.Unit, point
+		end
+	end
+
+	local offset = point - origin
+	if offset.Magnitude < 0.0001 then return nil end
+	return offset.Unit, point
+end
+
+-- Called from base.lua at the shot's first ballistics call, with the camera direction the weapon
+-- is about to fire along. Returning nil leaves the shot exactly as the game built it.
+local function aimSolve(camDir)
+	currentTarget, currentPoint = nil, nil
+	if not (alive() and SilentAim.Enabled) then return nil end
+	if typeof(camDir) ~= 'Vector3' or camDir.Magnitude < 0.0001 then return nil end
+	if not rollPassed() then return nil end
+
+	local camera = workspace.CurrentCamera
+	if not camera then return nil end
+	local unit = camDir.Unit
+	local origin = shotOrigin(camera.CFrame.Position, unit)
+
+	local ent = pickTarget(origin, unit)
+	if not ent then return nil end
+	local part = aimPart(ent)
+	if not part then return nil end
+
+	local dir, point = solveDirection(origin, part, ent, weaponStats())
+	if not dir then return nil end
+
+	currentTarget, currentPoint = ent, point
+	targetinfo.Targets[ent] = os.clock() + 1
+
+	if Debug.Enabled then
+		print(('[KOBALT] silent aim -> %s at %.0f studs'):format(
+			ent.Player and ent.Player.Name or 'npc',
+			(point - origin).Magnitude
+		))
+	end
+	return dir
+end
+
 -- ── Wallbang ─────────────────────────────────────────────────────────────────
-local realOrigPT
+-- The client walks its own bullet and stops at the first part Hitbox.passThrough rejects. Letting
+-- everything except enemy bodies and vehicles through means the walk reaches the target and the
+-- WeaponHit claim is sent. The server still arbitrates; this only removes the client's own veto.
+
+local realPassThrough
 local wallbangActive = false
 
 local function belongsToEntity(part)
@@ -757,200 +966,148 @@ local function belongsToEntity(part)
 	return false
 end
 
-pcall(function()
-	-- No cloneref: maximise chance of matching WeaponClientService's require cache.
-	local hitboxModule = require(game:GetService('ReplicatedStorage').RELOCATED_MODULES.Systems.Gameplay.WeaponSystem.SystemPackage.Hitbox)
-	local origPT = hitboxModule.passThrough
-	realOrigPT = hookfunction(origPT, function(part)
-		if not (wallbangActive and alive()) then return realOrigPT(part) end
-		if realOrigPT(part) then return true end          -- dead / eliminated / VehSoft
+if hitbox then
+	local store = shared.__kobaltPassThrough
+	if not store then
+		store = {original = hitbox.passThrough}
+		shared.__kobaltPassThrough = store
+	end
+	realPassThrough = store.original
+	hitbox.passThrough = function(part)
+		if not (wallbangActive and alive()) then return realPassThrough(part) end
+		if realPassThrough(part) then return true end
 		if typeof(part) ~= 'Instance' or not part:IsA('BasePart') then return false end
-		-- Keep vehicle chassis solid so drivers can't be shot through it.
 		local vehicles = workspace:FindFirstChild('Vehicles')
 		if vehicles and part:IsDescendantOf(vehicles) then return false end
-		-- Entity body parts block so the hit resolves correctly on the entity.
 		return not belongsToEntity(part)
-	end)
-end)
+	end
+end
 
 local function setWallbang(on)
-	if on and not realOrigPT then
-		vape:CreateNotification('Wallbang', 'Hitbox hook unavailable, wallbang inactive', 8, 'alert')
+	if on and not realPassThrough then
+		vape:CreateNotification('Wallbang', 'Hitbox unavailable, wallbang inactive', 8, 'alert')
 	end
-	wallbangActive = on and realOrigPT ~= nil
+	wallbangActive = on and realPassThrough ~= nil
 end
 
--- ── Aim-ray hook ─────────────────────────────────────────────────────────────
--- The weapon aim ray: workspace:Raycast(camPos + dir*k, dir*3000, FilterParams).
--- Skydive/movement ground-detection rays point almost straight down (Y < -0.85)
--- and are excluded by direction.
-local function isAimRay(direction)
-	if typeof(direction) ~= 'Vector3' then return false end
-	if direction.Magnitude < AIM_RAY_MIN then return false end
-	if direction.Unit.Y < -0.85 then return false end
-	return true
+-- ── Drawings ─────────────────────────────────────────────────────────────────
+
+local drawConn, fovCircle, markerDot, markerLine
+
+local function removeDrawings()
+	if drawConn then
+		drawConn:Disconnect()
+		drawConn = nil
+	end
+	for _, obj in {fovCircle, markerDot, markerLine} do
+		if obj then pcall(function() obj:Remove() end) end
+	end
+	fovCircle, markerDot, markerLine = nil, nil, nil
 end
 
-local function hookRaycast()
-	namecallHook = hookmetamethod(workspace, '__namecall', function(self, ...)
-		if not alive() or self ~= workspace or getnamecallmethod() ~= 'Raycast' then
-			return namecallHook(self, ...)
+-- WorldToViewportPoint's onScreen flag comes back nil on some executors, and Drawing.Visible
+-- rejects nil. Derive it from the camera frame instead.
+local function onScreen(point2, world, cf, viewport)
+	return (world - cf.Position):Dot(cf.LookVector) > 0
+		and point2.X >= 0 and point2.X <= viewport.X
+		and point2.Y >= 0 and point2.Y <= viewport.Y
+end
+
+local function redraw()
+	if not alive() then return removeDrawings() end
+	if not optionsReady then return end
+	local camera = workspace.CurrentCamera
+	if not camera then return end
+	local viewport = camera.ViewportSize
+	local centre = Vector2.new(viewport.X / 2, viewport.Y / 2)
+
+	if fovCircle then
+		-- A cone at or past 180 degrees covers the whole screen, so there is no circle to draw.
+		local show = SilentAim.Enabled and MaxAngle.Value < 180
+		fovCircle.Visible = show
+		if show then
+			local halfFov = math.rad(camera.FieldOfView / 2)
+			fovCircle.Position = centre
+			fovCircle.Radius = math.tan(math.rad(MaxAngle.Value / 2)) / math.tan(halfFov) * (viewport.Y / 2)
+			fovCircle.Color = Color3.fromHSV(FovColor.Hue, FovColor.Sat, FovColor.Value)
 		end
-		local origin, direction, params = ...
-		if not isAimRay(direction) or not params then
-			return namecallHook(self, ...)
-		end
-		if SilentAim.Enabled and rollPassed() then
-			local ent = scan(origin, direction.Unit)
-			if ent then
-				targetinfo.Targets[ent] = os.clock() + 1
-				local aimPoint = leadPosition(ent, origin, targetPart(ent))
-				local toTarget = aimPoint - origin
-				if toTarget.Magnitude > 0.01 then
-					-- Origin shift: start the ray SHIFT studs short of the target so it connects
-					-- through any wall. The short magnitude is below AIM_RAY_MIN, so this inner
-					-- call is never re-intercepted by this hook.
-					local unit = toTarget.Unit
-					if Debug.Enabled then
-						print('[KOBALT] silent aim -> '..(ent.Player and ent.Player.Name or 'npc')..' distance '..string.format('%.0f', toTarget.Magnitude))
-					end
-					if OriginShift.Enabled then
-						return namecallHook(self, aimPoint - unit * SHIFT, unit * (SHIFT + 0.5), params)
-					end
-					return namecallHook(self, origin, unit * direction.Magnitude, params)
-				end
+	end
+
+	if markerDot and markerLine then
+		local point = currentPoint
+		local fresh = point and currentTarget and currentTarget.Character
+			and currentTarget.Character.Parent ~= nil
+		if not fresh then
+			markerDot.Visible = false
+			markerLine.Visible = false
+		else
+			local cf = camera.CFrame
+			local screen = camera:WorldToViewportPoint(point)
+			local flat = Vector2.new(screen.X, screen.Y)
+			local show = onScreen(flat, point, cf, viewport)
+			local colour = Color3.fromHSV(MarkerColor.Hue, MarkerColor.Sat, MarkerColor.Value)
+			markerDot.Visible = show
+			markerLine.Visible = show
+			if show then
+				markerDot.Position = flat
+				markerDot.Color = colour
+				markerLine.From = centre
+				markerLine.To = flat
+				markerLine.Color = colour
 			end
 		end
-		return namecallHook(self, ...)
-	end)
-end
-
--- ── Origin visualizer ────────────────────────────────────────────────────────
-local visualConn
-local visuals
-
-local function hideVisuals()
-	if not visuals then return end
-	for _, d in visuals do d.Visible = false end
-end
-
--- Computed from the camera frame instead of the second return of WorldToViewportPoint, which
--- can come back nil on some executors and makes Drawing.Visible throw every frame.
-local function onScreen(pos2, worldPos, cf)
-	local vp = gameCamera.ViewportSize
-	return (worldPos - cf.Position):Dot(cf.LookVector) > 0
-		and pos2.X >= 0 and pos2.X <= vp.X
-		and pos2.Y >= 0 and pos2.Y <= vp.Y
-end
-
-local function updateVisuals()
-	if not (alive() and visuals and SilentAim.Enabled and OriginShift.Enabled) then return hideVisuals() end
-	local cf = gameCamera.CFrame
-	local ent = scan(cf.Position, cf.LookVector)
-	if not ent then return hideVisuals() end
-	local part = targetPart(ent)
-	local aimPoint = leadPosition(ent, cf.Position, part)
-	local toTarget = aimPoint - cf.Position
-	if toTarget.Magnitude < 0.01 then return hideVisuals() end
-	local shifted = aimPoint - toTarget.Unit * SHIFT
-
-	local sPos = gameCamera:WorldToViewportPoint(shifted)
-	local tPos = gameCamera:WorldToViewportPoint(aimPoint)
-	local sOn = onScreen(sPos, shifted, cf)
-	local tOn = onScreen(tPos, aimPoint, cf)
-	local vp = gameCamera.ViewportSize
-	local center = Vector2.new(vp.X / 2, vp.Y / 2)
-	local s2 = Vector2.new(sPos.X, sPos.Y)
-	local t2 = Vector2.new(tPos.X, tPos.Y)
-	local color = Color3.fromHSV(VisualColor.Hue, VisualColor.Sat, VisualColor.Value)
-
-	visuals.ring.Position = s2
-	visuals.ring.Color = color
-	visuals.ring.Visible = sOn
-	visuals.dot.Position = t2
-	visuals.dot.Color = color
-	visuals.dot.Visible = tOn
-	visuals.line.From = center
-	visuals.line.To = s2
-	visuals.line.Color = color
-	visuals.line.Visible = sOn
-	visuals.link.From = s2
-	visuals.link.To = t2
-	visuals.link.Color = color
-	visuals.link.Visible = sOn and tOn
-end
-
-local function setVisualizer(on)
-	if visualConn then
-		visualConn:Disconnect()
-		visualConn = nil
 	end
-	if visuals then
-		for _, d in visuals do pcall(function() d:Remove() end) end
-		visuals = nil
-	end
-	if not on then return end
-	visuals = {
-		line = Drawing.new('Line'),
-		link = Drawing.new('Line'),
-		ring = Drawing.new('Circle'),
-		dot = Drawing.new('Circle'),
-	}
-	visuals.line.Thickness = 1
-	visuals.link.Thickness = 1
-	visuals.ring.Radius = 8
-	visuals.ring.Thickness = 2
-	visuals.ring.NumSides = 24
-	visuals.dot.Radius = 3
-	visuals.dot.Filled = true
-	visualConn = runService.RenderStepped:Connect(updateVisuals)
 end
 
--- ── FOV circle ───────────────────────────────────────────────────────────────
-local fovConn
-local fovCircle
+local function syncDrawings()
+	if not optionsReady then return end
+	local want = alive() and (FovCircle.Enabled or Marker.Enabled)
+	if not want then return removeDrawings() end
 
-local function updateFov()
-	if not fovCircle then return end
-	if not (alive() and SilentAim.Enabled) or MaxAngle.Value >= 180 then
-		fovCircle.Visible = false
-		return
-	end
-	local vp = gameCamera.ViewportSize
-	local halfFov = math.rad(gameCamera.FieldOfView / 2)
-	local halfCone = math.rad(MaxAngle.Value / 2)
-	fovCircle.Position = Vector2.new(vp.X / 2, vp.Y / 2)
-	fovCircle.Radius = math.tan(halfCone) / math.tan(halfFov) * (vp.Y / 2)
-	fovCircle.Color = Color3.fromHSV(FovColor.Hue, FovColor.Sat, FovColor.Value)
-	fovCircle.Visible = true
-end
-
-local function setFov(on)
-	if fovConn then
-		fovConn:Disconnect()
-		fovConn = nil
-	end
-	if fovCircle then
+	if FovCircle.Enabled and not fovCircle then
+		fovCircle = Drawing.new('Circle')
+		fovCircle.Thickness = 1
+		fovCircle.NumSides = 64
+		fovCircle.Filled = false
+		fovCircle.Transparency = 1
+	elseif not FovCircle.Enabled and fovCircle then
 		pcall(function() fovCircle:Remove() end)
 		fovCircle = nil
 	end
-	if not on then return end
-	fovCircle = Drawing.new('Circle')
-	fovCircle.Thickness = 1
-	fovCircle.NumSides = 100
-	fovCircle.Filled = false
-	fovConn = runService.RenderStepped:Connect(updateFov)
+
+	if Marker.Enabled and not markerDot then
+		markerDot = Drawing.new('Circle')
+		markerDot.Radius = 4
+		markerDot.Filled = true
+		markerDot.NumSides = 16
+		markerDot.Transparency = 1
+		markerLine = Drawing.new('Line')
+		markerLine.Thickness = 1
+		markerLine.Transparency = 1
+	elseif not Marker.Enabled and markerDot then
+		pcall(function() markerDot:Remove() end)
+		pcall(function() markerLine:Remove() end)
+		markerDot, markerLine = nil, nil
+	end
+
+	if not drawConn then
+		drawConn = runService.RenderStepped:Connect(redraw)
+	end
 end
+
+-- ── Module ───────────────────────────────────────────────────────────────────
 
 SilentAim = vape.Categories.Combat:CreateModule({
 	Name = 'SilentAim',
 	Function = function(callback)
 		setWallbang(callback and Wallbang and Wallbang.Enabled)
+		if not callback then
+			currentTarget, currentPoint = nil, nil
+		end
+		syncDrawings()
 	end,
-	ExtraText = function()
-		return 'KOBALT'
-	end,
-	Tooltip = 'Redirects shots to the best enemy in any direction, shifting the origin so they connect through walls'
+	ExtraText = function() return 'KOBALT' end,
+	Tooltip = 'Redirects each shot onto the best enemy, solving lead and bullet drop the same way the game does'
 })
 Target = SilentAim:CreateTargets({Players = true})
 Range = SilentAim:CreateSlider({
@@ -964,9 +1121,9 @@ MaxAngle = SilentAim:CreateSlider({
 	Name = 'Max Angle',
 	Min = 5,
 	Max = 360,
-	Default = 360,
+	Default = 180,
 	Suffix = ' deg',
-	Tooltip = '360 scans every direction; lower values only take targets near your aim'
+	Tooltip = '360 takes targets in any direction; lower values only take targets near your aim'
 })
 HitChance = SilentAim:CreateSlider({
 	Name = 'Hit Chance',
@@ -975,37 +1132,27 @@ HitChance = SilentAim:CreateSlider({
 	Default = 100,
 	Suffix = '%'
 })
+AimPart = SilentAim:CreateDropdown({
+	Name = 'Aim Part',
+	List = {'Head', 'Torso', 'Root'},
+	Tooltip = 'Torso and Root are more forgiving on moving targets'
+})
 Wallbang = SilentAim:CreateToggle({
 	Name = 'Wallbang',
 	Default = true,
 	Function = function(callback)
 		setWallbang(SilentAim.Enabled and callback)
 	end,
-	Tooltip = 'Bullets pass through walls — only enemy bodies stop them'
+	Tooltip = 'Stops the client discarding a shot that crossed a wall; only enemy bodies block it'
 })
-AimTorso = SilentAim:CreateToggle({
-	Name = 'Aim Torso',
-	Tooltip = 'Target the torso instead of the head; more consistent on moving targets'
-})
-OriginShift = SilentAim:CreateToggle({
-	Name = 'Origin Shift',
-	Default = true,
-	Tooltip = 'Starts each shot just short of the target so it connects through walls'
-})
-Visualizer = SilentAim:CreateToggle({
-	Name = 'Origin Visualizer',
-	Function = setVisualizer,
-	Tooltip = 'Shows the shifted origin ring and the target point'
-})
-VisualColor = SilentAim:CreateColorSlider({
-	Name = 'Visualizer Color',
-	Function = function() end,
-	Darker = true
+VisibleOnly = SilentAim:CreateToggle({
+	Name = 'Visible Only',
+	Tooltip = 'Skip targets behind cover. Ignored while Wallbang is on'
 })
 FovCircle = SilentAim:CreateToggle({
 	Name = 'FOV Circle',
 	Default = true,
-	Function = setFov,
+	Function = syncDrawings,
 	Tooltip = 'Draws the Max Angle cone around the crosshair'
 })
 FovColor = SilentAim:CreateColorSlider({
@@ -1013,31 +1160,50 @@ FovColor = SilentAim:CreateColorSlider({
 	Function = function() end,
 	Darker = true
 })
+Marker = SilentAim:CreateToggle({
+	Name = 'Target Marker',
+	Function = syncDrawings,
+	Tooltip = 'Marks the point the last shot was solved onto'
+})
+MarkerColor = SilentAim:CreateColorSlider({
+	Name = 'Marker Color',
+	Function = function() end,
+	Darker = true
+})
 
 Debug = vape.Categories.Combat:CreateModule({
 	Name = 'KOBALT Debug',
-	Function = function()
-	end,
-	Tooltip = 'Prints silent aim hits to the console'
+	Function = function() end,
+	Tooltip = 'Prints each redirected shot to the console'
 })
 
+if ballistics then
+	kobalt.aimSolve = aimSolve
+else
+	vape:CreateNotification('SilentAim', 'Ballistics unavailable, SilentAim inactive', 10, 'alert')
+end
+
 vape:Clean(function()
-	setVisualizer(false)
-	setFov(false)
+	kobalt.aimSolve = nil
+	wallbangActive = false
+	removeDrawings()
 end)
 
-hookRaycast()
-if Debug.Enabled then print('[KOBALT] raycast hook installed') end
+optionsReady = true
+setWallbang(SilentAim.Enabled and Wallbang.Enabled)
+syncDrawings()
 end
 
 -- ===== Combat/BulletTracers.lua =====
 do
--- Bullet tracers via a secondary workspace.__namecall hook.
--- Hooks chain: BulletTracers wraps whatever hook is currently on __namecall (SilentAim or the
--- original). The result is the actual post-modified raycast return value -- we see where the
--- bullet went, not where the camera aimed.
+-- Bullet tracers, drawn from the shot the game actually fired.
+--
+-- This used to wrap workspace.__namecall and watch for the long camera raycast. That ray is only
+-- built to pick a muzzle direction in third person (WeaponClientService:1363) and never runs in
+-- first person, so tracers were missing exactly when you were aiming down sights. BallisticsFx
+-- .tracer is called once per shot from fireOne:1517 with the real muzzle origin and the final
+-- direction, after spread and after SilentAim's redirect, so it sees every shot and the true path.
 
-local btHook
 local tracerFolder
 
 local function ensureFolder()
@@ -1096,9 +1262,18 @@ local function spawnTracer(origin, hitPos, color, coreWidth, glowWidth, fadeTime
 	end)
 end
 
-local AIM_RAY_MIN = 2000
+local MAX_TRACE = 3000
 
 local BulletTracers, TracerColor, CoreWidth, GlowWidth, FadeTime, MissTracers
+
+local fx
+pcall(function()
+	-- No cloneref: BallisticsFx is hooked, so this must be the same module object fireOne calls.
+	fx = require(game:GetService('ReplicatedStorage').RELOCATED_MODULES.Systems.Gameplay.WeaponSystem.SystemPackage.BallisticsFx)
+end)
+
+local traceParams = RaycastParams.new()
+traceParams.FilterType = Enum.RaycastFilterType.Exclude
 
 BulletTracers = vape.Categories.Render:CreateModule({
 	Name = 'Bullet Tracers',
@@ -1143,36 +1318,43 @@ MissTracers = BulletTracers:CreateToggle({
 	Tooltip = 'Show a faint tracer when the shot hits nothing'
 })
 
--- Install hook unconditionally after module vars are ready.
--- Chains on top of whatever hook is already installed (SilentAim or original).
-btHook = hookmetamethod(workspace, '__namecall', function(self, ...)
-	-- Cache method name before the chain call in case the context is consumed.
-	local method = getnamecallmethod()
-	local result = btHook(self, ...)
-	if not alive() or not BulletTracers.Enabled or self ~= workspace or method ~= 'Raycast' then
-		return result
-	end
-	local origin, direction = ...
-	if typeof(direction) ~= 'Vector3' or direction.Magnitude < AIM_RAY_MIN then
-		return result
-	end
-	-- Reject downward physics/fall-detection rays (same filter as SilentAim).
-	-- Skydiving ground-check rays point almost straight down (Y < -0.85); weapon
-	-- aim rays follow the camera and are never this steep.
-	if direction.Unit.Y < -0.85 then return result end
+local function drawShot(origin, direction)
+	if typeof(origin) ~= 'Vector3' or typeof(direction) ~= 'Vector3' then return end
+	if direction.Magnitude < 0.0001 then return end
+
+	local char = lplr.Character
+	traceParams.FilterDescendantsInstances = {char, tracerFolder, workspace.CurrentCamera}
+	local hit = workspace:Raycast(origin, direction.Unit * MAX_TRACE, traceParams)
+
 	local h, s, v = TracerColor.Hue, TracerColor.Sat, TracerColor.Value
-	local color = Color3.fromHSV(h or 0.6, s or 1, v or 1)
 	local cw = (CoreWidth.Value or 3) / 100
 	local gw = (GlowWidth.Value or 8) / 100
 	local ft = (FadeTime.Value or 4) / 10
-	if result then
-		task.spawn(spawnTracer, origin, result.Position, color, cw, gw, ft)
+
+	if hit then
+		spawnTracer(origin, hit.Position, Color3.fromHSV(h or 0.6, s or 1, v or 1), cw, gw, ft)
 	elseif MissTracers and MissTracers.Enabled then
-		local missEnd = origin + direction.Unit * AIM_RAY_MIN
-		task.spawn(spawnTracer, origin, missEnd, Color3.fromHSV(h or 0.6, (s or 1) * 0.4, v or 1), cw * 0.5, gw * 0.5, ft * 0.6)
+		local missEnd = origin + direction.Unit * MAX_TRACE
+		spawnTracer(origin, missEnd, Color3.fromHSV(h or 0.6, (s or 1) * 0.4, v or 1), cw * 0.5, gw * 0.5, ft * 0.6)
 	end
-	return result
-end)
+end
+
+if fx then
+	-- Stock copy is kept across reinjection, since re-requiring hands back the hooked table.
+	local store = shared.__kobaltTracerFx
+	if not store then
+		store = {original = fx.tracer}
+		shared.__kobaltTracerFx = store
+	end
+	fx.tracer = function(origin, direction, ...)
+		if alive() and BulletTracers.Enabled then
+			task.spawn(drawShot, origin, direction)
+		end
+		return store.original(origin, direction, ...)
+	end
+else
+	vape:CreateNotification('Bullet Tracers', 'BallisticsFx unavailable, tracers inactive', 10, 'alert')
+end
 end
 
 -- ===== Combat/HitConfirm.lua =====
