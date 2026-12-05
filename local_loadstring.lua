@@ -221,7 +221,7 @@ local function patchCompiledChunk(source)
 	-- FOV w2s fix: bind at priority 1 so FOV is set before ESP's RenderStepped reads it.
 	source = replaceAllPlain(source, FOV_RS, FOV_RS_FIX)
 	-- Reinject button: load this loader instead of the upstream one, which would drop the KOBALT build.
-	source = replaceAllPlain(source, "loadstring(game:HttpGet('https://raw.githubusercontent.com/7GrandDadPGN/VapeCompiled/'..readfile('newvape/profiles/commit.txt')..'/loader.lua', true))()", "loadstring(game:HttpGet('https://raw.githubusercontent.com/Cunzaki/vape-kobalt-loader/main/local_loadstring.lua', true))()")
+	source = replaceAllPlain(source, "loadstring(game:HttpGet('https://raw.githubusercontent.com/7GrandDadPGN/VapeCompiled/'..readfile('newvape/profiles/commit.txt')..'/loader.lua', true))()", "loadstring(game:HttpGet('https://raw.githubusercontent.com/Cunzaki/vape-kobalt-loader/main/local_loadstring.lua?t='..os.time(), true))()")
 	return source
 end
 
@@ -304,7 +304,8 @@ if shared.vape then
 	shared.vape:Uninject()
 end
 shared.__kobaltGen = (shared.__kobaltGen or 0) + 1
-shared.vapeLoader = "loadstring(game:HttpGet('https://raw.githubusercontent.com/Cunzaki/vape-kobalt-loader/main/local_loadstring.lua', true))()"
+-- ?t= busts the raw.githubusercontent CDN cache, which otherwise serves a stale main for minutes after a push.
+shared.vapeLoader = "loadstring(game:HttpGet('https://raw.githubusercontent.com/Cunzaki/vape-kobalt-loader/main/local_loadstring.lua?t='..os.time(), true))()"
 
 local vape = loadstring(patchCompiledChunk(fetchAsset('guis/new.lua')), 'gui')()
 shared.vape = vape
@@ -956,7 +957,7 @@ Range = SilentAim:CreateSlider({
 	Name = 'Range',
 	Min = 10,
 	Max = 1000,
-	Default = 85,
+	Default = 400,
 	Suffix = ' studs'
 })
 MaxAngle = SilentAim:CreateSlider({
@@ -1430,33 +1431,39 @@ SpeedBoost = MovementMods:CreateSlider({
 	Function = applyMovement,
 	Suffix = 'x'
 })
--- Default-on toggles run Function before the assignment below returns, so the loop reads this flag
--- instead of InstantDrop.Enabled (which would still be nil at that point).
-local dropOn = false
+-- Option toggles call Function synchronously: on creation when Default is set, and again from
+-- vape:Load() for every saved toggle. A loop here never returned, which froze the build mid-way and
+-- stopped vape:Load() from finishing (no profile, no saves, dead toggles). The loop gets its own
+-- thread; the token ends the old loop on toggle-off and stops duplicates on rapid re-toggles.
+local dropToken = 0
 InstantDrop = MovementMods:CreateToggle({
 	Name = 'Instant Drop',
+	Default = true,
 	Function = function(callback)
-		dropOn = callback
+		dropToken += 1
 		if not callback then return end
-		repeat
-			local char = lplr.Character
-			local root = char and char:FindFirstChild('HumanoidRootPart')
-			if root then
-				local vy = root.AssemblyLinearVelocity.Y
-				local inDeploy = char:GetAttribute('Deploy')
-				if vy < -80 or inDeploy then
-					local rcParams = RaycastParams.new()
-					rcParams.FilterDescendantsInstances = {char}
-					rcParams.FilterType = Enum.RaycastFilterType.Exclude
-					local result = workspace:Raycast(root.Position, Vector3.new(0, -5000, 0), rcParams)
-					if result then
-						root.CFrame = CFrame.new(result.Position + Vector3.new(0, 3, 0))
+		local token = dropToken
+		task.spawn(function()
+			repeat
+				local char = lplr.Character
+				local root = char and char:FindFirstChild('HumanoidRootPart')
+				if root then
+					local vy = root.AssemblyLinearVelocity.Y
+					local inDeploy = char:GetAttribute('Deploy')
+					if vy < -80 or inDeploy then
+						local rcParams = RaycastParams.new()
+						rcParams.FilterDescendantsInstances = {char}
+						rcParams.FilterType = Enum.RaycastFilterType.Exclude
+						local result = workspace:Raycast(root.Position, Vector3.new(0, -5000, 0), rcParams)
+						if result then
+							root.CFrame = CFrame.new(result.Position + Vector3.new(0, 3, 0))
+						end
+						task.wait(3)
 					end
-					task.wait(3)
 				end
-			end
-			task.wait(0.1)
-		until not dropOn or not alive()
+				task.wait(0.1)
+			until dropToken ~= token or not alive()
+		end)
 	end,
 	Tooltip = 'Automatically teleports to ground when falling fast (>80 studs/s) or during skydive'
 })
@@ -2423,7 +2430,17 @@ end
 end
 
 if gameScript then
-	loadstring(patchCompiledChunk(gameScript), tostring(game.PlaceId))()
+	-- A throw anywhere in the game script used to skip vape:Load() below, so the profile never loaded,
+	-- nothing ever saved and toggles looked dead. Contain it and say what broke instead.
+	local chunk, compileErr = loadstring(patchCompiledChunk(gameScript), tostring(game.PlaceId))
+	local ok, runErr = false, compileErr
+	if chunk then
+		ok, runErr = xpcall(chunk, debug.traceback)
+	end
+	if not ok then
+		warn('[KOBALT] game script failed: '..tostring(runErr))
+		vape:CreateNotification('KOBALT', 'Game script error, see console: '..tostring(runErr):match('[^\n]*'), 30, 'alert')
+	end
 end
 
 vape.Init = nil
