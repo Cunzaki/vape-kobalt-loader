@@ -1,0 +1,2358 @@
+--[[
+	Vape V4 local loader with universal NPC detection patch.
+
+	Drop this into your executor and run it. It fetches the same compiled build the official loadstring uses, then
+	injects the NPC detection patch into games/universal.lua before executing it, so the patch survives upstream
+	updates instead of being clobbered by them.
+
+	Why not a raw GitHub loadstring: VapeV4ForRoblox is the source-only repo. The client runs code from the
+	VapeCompiled repo (published by CI from the private upstream), and main.lua fetches games/universal.lua directly.
+	Editing src/ on this machine cannot affect the running client unless you republish VapeCompiled yourself.
+]]
+
+local PATCH = [==[
+--[[ VAPE-NPC-PATCH-BEGIN ]]
+-- Humanoid-less rigs have no health signals to subscribe to.
+local vapeUpdateConnections = entitylib.getUpdateConnections
+entitylib.getUpdateConnections = function(entity)
+	if not entity.Humanoid then return {} end
+	return vapeUpdateConnections(entity)
+end
+
+run(function()
+	-- An NPC is any Model in workspace with a HumanoidRootPart that no Player owns. There is no global NPC
+	-- toggle to gate on: each module filters entity.NPC through its own Targets setting.
+	local lib = entitylib
+	local candidates = {}
+	local running = true
+
+	local function teamCheck(entity)
+		local mine = lplr.Character and lplr.Character:GetAttribute('TeamId')
+		return mine == nil or entity.Character:GetAttribute('TeamId') ~= mine
+	end
+
+	local function addCandidate(obj)
+		if obj.Name == 'HumanoidRootPart' and obj.Parent and obj.Parent:IsA('Model') then
+			candidates[obj.Parent] = true
+		end
+	end
+
+	local function isPending(model)
+		local thread = lib.EntityThreads[model]
+		return thread ~= nil and coroutine.status(thread) ~= 'dead'
+	end
+
+	local function update(model)
+		local entity = lib.getEntity(model)
+		if not model:IsDescendantOf(workspace) or not model:FindFirstChild('HumanoidRootPart') then
+			candidates[model] = nil
+			if (entity and entity.NPC) or (not entity and isPending(model)) then
+				lib.removeEntity(model)
+			end
+			return
+		end
+
+		local owner = playersService:GetPlayerFromCharacter(model)
+		if owner then
+			-- Character can be assigned after the model replicates; hand a misfiled rig back to its player.
+			if owner ~= lplr and ((entity and entity.NPC) or (not entity and not isPending(model))) then
+				lib.refreshEntity(model, owner)
+			end
+		elseif model:GetAttribute('IsBot') == false or model:IsDescendantOf(gameCamera) then
+			return
+		elseif not entity then
+			if not isPending(model) then
+				lib.addEntity(model, nil, teamCheck)
+			end
+		elseif entity.NPC and (entity.RootPart.Parent ~= model or entity.Targetable ~= teamCheck(entity)) then
+			lib.refreshEntity(model)
+		end
+	end
+
+	local connection = workspace.DescendantAdded:Connect(addCandidate)
+	-- ponytail: full GetDescendants on the main thread during inject freezes big maps; seed async.
+	task.defer(function()
+		for _, obj in workspace:GetDescendants() do
+			addCandidate(obj)
+		end
+	end)
+
+	vape:Clean(function()
+		running = false
+		connection:Disconnect()
+		table.clear(candidates)
+	end)
+
+	-- Polled rather than purely event driven: streaming, late Character assignment, removal at any depth and
+	-- team changes are all covered by one reconcile pass over the known rigs.
+	task.spawn(function()
+		while running and lib.Running do
+			for model in table.clone(candidates) do
+				local ok, err = pcall(update, model)
+				if not ok then
+					warn('NPC scanner: '..tostring(err))
+				end
+			end
+			task.wait(0.5)
+		end
+	end)
+end)
+--[[ VAPE-NPC-PATCH-END ]]
+]==]
+
+-- The patch goes right after this call: it must be at chunk scope, and start() wipes entities registered earlier.
+local ANCHOR = "\nentitylib.start()\n"
+
+local isfile = isfile or function(path)
+	local ok, body = pcall(readfile, path)
+	return ok and body ~= nil and body ~= ''
+end
+
+local offline = isfile('newvape/games/universal.lua') and isfile('newvape/guis/new.lua')
+
+local function replaceAllPlain(source, needle, repl)
+	local from = 1
+	local limit = 0
+	while limit < 32 do
+		local startPos = source:find(needle, from, true)
+		if not startPos then
+			break
+		end
+		source = source:sub(1, startPos - 1) .. repl .. source:sub(startPos + #needle)
+		from = startPos + #repl
+		limit += 1
+	end
+	return source
+end
+
+-- Prefer executor workspace cache (newvape/*) when VapeCompiled is unreachable.
+local function fetchAsset(relativePath)
+	local localPath = 'newvape/' .. relativePath
+	if isfile(localPath) then
+		return readfile(localPath)
+	end
+	if offline then
+		error('Offline cache missing: ' .. localPath)
+	end
+	local url = base .. relativePath
+	local ok, body = pcall(function()
+		return game:HttpGet(url, true)
+	end)
+	if not ok or not body or body == '404: Not Found' or body == '' then
+		error('Requested asset failed to download: ' .. url .. ' (also missing ' .. localPath .. ')')
+	end
+	return body
+end
+
+local function report(text)
+	if shared.vape and shared.vape.CreateNotification then
+		shared.vape:CreateNotification('Vape Patch', text, 10, 'info')
+	else
+		warn('Vape Patch: '..text)
+	end
+end
+
+-- Commit id labels the build; workspace cache wins when GitHub is gone.
+local commit = 'main'
+if isfile('newvape/profiles/commit.txt') then
+	local cached = readfile('newvape/profiles/commit.txt'):gsub('%s+', '')
+	if #cached == 40 then
+		commit = cached
+	end
+end
+if commit == 'main' and not offline then
+	local ok, html = pcall(function()
+		return game:HttpGet('https://github.com/7GrandDadPGN/VapeCompiled')
+	end)
+	if ok and html then
+		local found = html:find('currentOid')
+		if found then
+			local hash = html:sub(found + 13, found + 52)
+			if #hash == 40 then
+				commit = hash
+			end
+		end
+	end
+end
+
+local base = 'https://raw.githubusercontent.com/7GrandDadPGN/VapeCompiled/'..commit..'/'
+
+local VAPE_CDN = "return game:HttpGet('https://raw.githubusercontent.com/7GrandDadPGN/VapeCompiled/'..readfile('newvape/profiles/commit.txt')..'/'..select(1, path:gsub('newvape/', '')), true)"
+-- Never fall through to HttpGet offline: dead CDN calls can hang the client for a long time.
+local VAPE_CDN_OFFLINE = "local _rel=select(1, path:gsub('newvape/', '')); local _disk='newvape/'.._rel; if isfile(_disk) then return readfile(_disk) end; error('offline cache missing: '.._disk)"
+local WHITELIST_FETCH = "whitelist.textdata = game:HttpGet('https://raw.githubusercontent.com/7GrandDadPGN/whitelists/'..commit..'/PlayerWhitelist.json', true)"
+local WHITELIST_OFFLINE = "whitelist.textdata = isfile('newvape/profiles/whitelist.json') and readfile('newvape/profiles/whitelist.json') or '{}'"
+
+local ESP_VIS_2D = "local rootPos, rootVis = gameCamera:WorldToViewportPoint(entity.RootPart.Position)\n\t\t\t\tfor _, obj in EntityESP do\n\t\t\t\t\tobj.Visible = rootVis\n\t\t\t\tend\n\t\t\t\tif not rootVis then continue end"
+local ESP_VIS_2D_FIX = "local rootPos, rootVis = gameCamera:WorldToViewportPoint(entity.RootPart.Position)\n\t\t\t\tlocal showEsp = rootVis or rootPos.Z > 0\n\t\t\t\tfor _, obj in EntityESP do\n\t\t\t\t\tobj.Visible = showEsp\n\t\t\t\tend\n\t\t\t\tif not showEsp then continue end"
+local ESP_VIS_3D = "local _, rootVis = gameCamera:WorldToViewportPoint(entity.RootPart.Position)\n\t\t\t\tfor _, obj in EntityESP do\n\t\t\t\t\tobj.Visible = rootVis\n\t\t\t\tend\n\t\t\t\tif not rootVis then continue end"
+local ESP_VIS_3D_FIX = "local rootPos, rootVis = gameCamera:WorldToViewportPoint(entity.RootPart.Position)\n\t\t\t\tlocal showEsp = rootVis or rootPos.Z > 0\n\t\t\t\tfor _, obj in EntityESP do\n\t\t\t\t\tobj.Visible = showEsp\n\t\t\t\tend\n\t\t\t\tif not showEsp then continue end"
+local NAMETAG_NORMAL = "local headPos, headVis = gameCamera:WorldToViewportPoint(entity.RootPart.Position + Vector3.new(0, entity.HipHeight + 1, 0))\n\t\t\t\tnametag.Visible = headVis\n\t\t\t\tif not headVis then\n\t\t\t\t\tcontinue\n\t\t\t\tend"
+local NAMETAG_NORMAL_FIX = "local headPos, headVis = gameCamera:WorldToViewportPoint(entity.RootPart.Position + Vector3.new(0, entity.HipHeight + 1, 0))\n\t\t\t\tlocal showTag = headVis or headPos.Z > 0\n\t\t\t\tnametag.Visible = showTag\n\t\t\t\tif not showTag then\n\t\t\t\t\tcontinue\n\t\t\t\tend"
+local NAMETAG_DRAWING = "local headPos, headVis = gameCamera:WorldToViewportPoint(entity.RootPart.Position + Vector3.new(0, entity.HipHeight + 1, 0))\n\t\t\t\tnametag.Text.Visible = headVis\n\t\t\t\tnametag.BG.Visible = headVis\n\t\t\t\tif not headVis then\n\t\t\t\t\tcontinue\n\t\t\t\tend"
+local NAMETAG_DRAWING_FIX = "local headPos, headVis = gameCamera:WorldToViewportPoint(entity.RootPart.Position + Vector3.new(0, entity.HipHeight + 1, 0))\n\t\t\t\tlocal showTag = headVis or headPos.Z > 0\n\t\t\t\tnametag.Text.Visible = showTag\n\t\t\t\tnametag.BG.Visible = showTag\n\t\t\t\tif not showTag then\n\t\t\t\t\tcontinue\n\t\t\t\tend"
+
+-- FOV changer: BindToRenderStep at priority 300 fires AFTER the game's Camera service (priority 200) so vape's
+-- FOV override wins every frame. Priority 1 fired before the game, letting the game reset it afterwards.
+-- RenderStepped (priority 100+) fires after all BindToRenderStep, so ESP's WorldToViewportPoint reads the
+-- already-overridden FOV and positions match what the camera actually renders.
+local FOV_RS = "\t\t\t\tFOV:Clean(runService.RenderStepped:Connect(function()\n\t\t\t\t\tgameCamera.FieldOfView = Value.Value\n\t\t\t\tend))"
+local FOV_RS_FIX = "\t\t\t\tlocal _fovKey = 'vapeFOV_'..tostring(math.random(1000000000))\n\t\t\t\trunService:BindToRenderStep(_fovKey, 300, function()\n\t\t\t\t\tgameCamera.FieldOfView = Value.Value\n\t\t\t\tend)\n\t\t\t\tFOV:Clean(function() runService:UnbindFromRenderStep(_fovKey) end)"
+
+local function patchCompiledChunk(source)
+	source = replaceAllPlain(source, VAPE_CDN, VAPE_CDN_OFFLINE)
+	source = replaceAllPlain(source, WHITELIST_FETCH, WHITELIST_OFFLINE)
+	source = replaceAllPlain(
+		source,
+		'if whitelist.data.Announcement.expiretime > os.time() then',
+		'if whitelist.data.Announcement and whitelist.data.Announcement.expiretime > os.time() then'
+	)
+	-- ponytail: Scriptable cameras (KOBALT) often set onScreen=false while Z>0; stock render hides Drawing/UI overlays.
+	source = replaceAllPlain(source, ESP_VIS_2D, ESP_VIS_2D_FIX)
+	source = replaceAllPlain(source, ESP_VIS_3D, ESP_VIS_3D_FIX)
+	source = replaceAllPlain(source, NAMETAG_NORMAL, NAMETAG_NORMAL_FIX)
+	source = replaceAllPlain(source, NAMETAG_DRAWING, NAMETAG_DRAWING_FIX)
+	source = replaceAllPlain(source, 'EntityTracer.Visible = rootVis', 'EntityTracer.Visible = rootVis or rootPos.Z > 0')
+	-- FOV circle: gui size can be wrong offline; SilentAim hid the circle unless Mode was Mouse.
+	source = replaceAllPlain(source, 'CircleObject.Position = vape.gui.AbsoluteSize / 2', 'CircleObject.Position = gameCamera.ViewportSize / 2')
+	source = replaceAllPlain(source, 'CircleObject.Visible = callback and Mode.Value == \'Mouse\'', 'CircleObject.Visible = callback')
+	source = replaceAllPlain(source, 'CircleObject.Visible = SilentAim.Enabled and val == \'Mouse\'', 'CircleObject.Visible = SilentAim.Enabled')
+	source = replaceAllPlain(source, 'CircleObject.Visible = SilentAim.Enabled and Mode.Value == \'Mouse\'', 'CircleObject.Visible = SilentAim.Enabled')
+	-- FOV w2s fix: bind at priority 1 so FOV is set before ESP's RenderStepped reads it.
+	source = replaceAllPlain(source, FOV_RS, FOV_RS_FIX)
+	-- SilentAim: targetPart was declared AFTER getTarget, so getTarget's closure couldn't
+	-- see it (Lua lexical scoping). Move it above getTarget so the reference resolves.
+	source = replaceAllPlain(
+		source,
+		'return theirTeam ~= myTeam\nend\n\nlocal function getTarget()',
+		'return theirTeam ~= myTeam\nend\n\nlocal function targetPart(ent)\n\tif AimTorso and AimTorso.Enabled then\n\t\tlocal torso = ent.Character and ent.Character:FindFirstChild(\'Torso\')\n\t\tif torso then return torso end\n\tend\n\treturn ent.Head\nend\n\nlocal function getTarget()'
+	)
+	-- Remove the duplicate targetPart that follows leadPosition in the compiled source.
+	source = replaceAllPlain(
+		source,
+		'\nlocal function targetPart(ent)\n\tif AimTorso and AimTorso.Enabled then\n\t\tlocal torso = ent.Character and ent.Character:FindFirstChild(\'Torso\')\n\t\tif torso then return torso end\n\tend\n\treturn ent.Head\nend\n\nlocal function leadPosition(',
+		'\n\nlocal function leadPosition('
+	)
+	-- BulletTracers: reject steep-downward rays (physics/fall-detection) that were
+	-- falsely triggering tracers during skydiving.
+	source = replaceAllPlain(
+		source,
+		'if typeof(direction) ~= \'Vector3\' or direction.Magnitude < AIM_RAY_MIN then\n\t\treturn result\n\tend',
+		'if typeof(direction) ~= \'Vector3\' or direction.Magnitude < AIM_RAY_MIN then\n\t\treturn result\n\tend\n\tif direction.Unit.Y < -0.85 then return result end'
+	)
+	return source
+end
+
+-- Resolve the game-specific port for this place, if one exists.
+local gameScript
+do
+	local placePath = 'games/' .. game.PlaceId .. '.lua'
+	if isfile('newvape/' .. placePath) then
+		gameScript = readfile('newvape/' .. placePath)
+	elseif not offline then
+		local ok, body = pcall(function()
+			return game:HttpGet(base .. placePath, true)
+		end)
+		if ok and body and body ~= '404: Not Found' and body ~= '' then
+			gameScript = body
+		end
+	end
+end
+
+-- Patch the universal before it executes. If the anchor ever moves upstream we patch nothing and say so loudly
+-- rather than silently running an unpatched build.
+local universal = patchCompiledChunk(fetchAsset('games/universal.lua'))
+local function escapePattern(text)
+	return (text:gsub('[%^%$%(%)%%%.%[%]%*%+%-%?]', '%%%0'))
+end
+
+-- Reported after the GUI exists, otherwise the message has nowhere to show.
+local anchorStart, anchorEnd = universal:find(ANCHOR, 1, true)
+if universal:find('VAPE-NPC-PATCH-BEGIN', 1, true) then
+	anchorStart = anchorStart or 1
+elseif anchorStart then
+	universal = universal:sub(1, anchorEnd)..PATCH..universal:sub(anchorEnd + 1)
+else
+	warn('Vape Patch: NPC patch anchor not found in universal.lua ('..commit:sub(1, 7)..'), running unpatched.')
+end
+
+--[[
+	Mirror of NewMainScript.lua from here down.
+]]
+local playersService = cloneref(game:GetService('Players'))
+local lplr = playersService.LocalPlayer
+
+-- The universal loads entitylib with downloadFile, which reads the on-disk copy when one exists. entity.lua is a
+-- separate compiled asset and its addEntity still requires a Humanoid, which would discard every humanoid-less NPC
+-- the scanner just found. Pre-seed the cache with a patched copy so downloadFile picks it up.
+local ENTITY_ANCHOR = "\t\tlocal hum = waitForChildOfType(char, 'Humanoid', 10)\n\t\tlocal humrootpart = hum and waitForChildOfType(hum, 'RootPart', workspace.StreamingEnabled and math.huge or 10, true, 'HumanoidRootPart')\n\t\tlocal head = cloneref(char:WaitForChild('Head', 10) or humrootpart or workspace)\n\n\t\tif hum and humrootpart then\n\t\t\tlocal entity = {\n\t\t\t\tConnections = {},\n\t\t\t\tCharacter = char,\n\t\t\t\tHealth = hum.Health,\n\t\t\t\tHead = head,\n\t\t\t\tHumanoid = hum,\n\t\t\t\tHumanoidRootPart = humrootpart,\n\t\t\t\tHipHeight = hum.HipHeight + (humrootpart.Size.Y / 2) + (hum.RigType == Enum.HumanoidRigType.R6 and 2 or 0),\n\t\t\t\tMaxHealth = hum.MaxHealth,"
+
+local ENTITY_PATCH = "\t\t-- Look the root up by name; it is not a class. Detection keys on the HumanoidRootPart, and the Humanoid is\n\t\t-- only needed for player characters, so an NPC never waits on one that may never exist.\n\t\tlocal humrootpart = char:WaitForChild('HumanoidRootPart', workspace.StreamingEnabled and 9e9 or 10)\n\t\thumrootpart = humrootpart and cloneref(humrootpart)\n\t\tlocal hum = humrootpart and char:FindFirstChildWhichIsA('Humanoid')\n\t\tif not hum and plr then\n\t\t\thum = waitForChildOfType(char, 'Humanoid', 10)\n\t\tend\n\t\t-- A character with a Humanoid still gets its Head awaited, so skeleton ESP does not bind to the root by accident.\n\t\tlocal head = cloneref(hum and char:WaitForChild('Head', 10) or char:FindFirstChild('Head') or humrootpart or workspace)\n\n\t\tif humrootpart and (hum or not plr) then\n\t\t\tlocal entity = {\n\t\t\t\tConnections = {},\n\t\t\t\tCharacter = char,\n\t\t\t\tHealth = hum and hum.Health or 1,\n\t\t\t\tHead = head,\n\t\t\t\tHumanoid = hum,\n\t\t\t\tHumanoidRootPart = humrootpart,\n\t\t\t\tHipHeight = hum and (hum.HipHeight + (humrootpart.Size.Y / 2) + (hum.RigType == Enum.HumanoidRigType.R6 and 2 or 0)) or humrootpart.Size.Y / 2,\n\t\t\t\tMaxHealth = hum and hum.MaxHealth or 1,"
+
+local entitySource = fetchAsset('libraries/entity.lua')
+if entitySource:find('Look the root up by name', 1, true) then
+	-- Already patched in workspace cache.
+elseif entitySource:find(ENTITY_ANCHOR, 1, true) then
+	entitySource = entitySource:gsub(escapePattern(ENTITY_ANCHOR..'\n'), (ENTITY_PATCH..'\n'):gsub('%%', '%%%%'), 1)
+	entitySource = entitySource:gsub(escapePattern('entity.Health = hum.Health\n\t\t\t\t\t\tentity.MaxHealth = hum.MaxHealth'), 'if hum then\n\t\t\t\t\t\t\tentity.Health = hum.Health\n\t\t\t\t\t\t\tentity.MaxHealth = hum.MaxHealth\n\t\t\t\t\t\tend', 1)
+else
+	report('entity.lua anchor not found ('..commit:sub(1, 7)..'); humanoid-less NPCs will be skipped.')
+end
+
+for _, folder in {'newvape', 'newvape/profiles', 'newvape/libraries', 'newvape/assets', 'newvape/assets/new', 'newvape/games', 'newvape/guis'} do
+	if not isfolder(folder) then
+		makefolder(folder)
+	end
+end
+
+-- Reuse the official cache-busting rule: if the commit changed, drop the cached libraries so hash/prediction are not
+-- served from a previous build. entity.lua is rewritten immediately after, with the patch applied.
+local stamp = 'newvape/profiles/commit.txt'
+local storedCommit = isfile(stamp) and readfile(stamp) or nil
+if storedCommit and storedCommit ~= commit and listfiles then
+	for _, file in listfiles('newvape/libraries') do
+		delfile(file)
+	end
+end
+
+writefile(stamp, commit)
+writefile('newvape/libraries/entity.lua', entitySource)
+
+if shared.vape then
+	shared.vape:Uninject()
+end
+
+local vape = loadstring(patchCompiledChunk(fetchAsset('guis/new.lua')), 'gui')()
+shared.vape = vape
+
+loadstring(universal, 'universal')()
+
+-- KOBALT: the compiled game script predates the local src/ fixes, so run the full local build instead.
+if game.PlaceId == 116409709288055 then
+	local kobaltBuild = [==========[
+-- ===== base.lua =====
+local loadstring = function(...)
+	local res, err = loadstring(...)
+	if err and vape then
+		vape:CreateNotification('Vape', 'Failed to load : '..err, 30, 'alert')
+	end
+	return res
+end
+local isfile = isfile or function(file)
+	local suc, res = pcall(function()
+		return readfile(file)
+	end)
+	return suc and res ~= nil and res ~= ''
+end
+local function downloadFile(path, func)
+	if not isfile(path) then
+		local suc, res = pcall(function()
+			return game:HttpGet('https://raw.githubusercontent.com/7GrandDadPGN/VapeCompiled/'..readfile('newvape/profiles/commit.txt')..'/'..select(1, path:gsub('newvape/', '')), true)
+		end)
+		if not suc or res == '404: Not Found' then
+			error(res)
+		end
+		if path:find('.lua') then
+			res = '--This watermark is used to delete the file if its cached, remove it to make the file persist after vape updates.\n'..res
+		end
+		writefile(path, res)
+	end
+	return (func or readfile)(path)
+end
+local run = function(func)
+	func()
+end
+local cloneref = cloneref or function(obj)
+	return obj
+end
+
+local playersService = cloneref(game:GetService('Players'))
+local inputService = cloneref(game:GetService('UserInputService'))
+local runService = cloneref(game:GetService('RunService'))
+
+local gameCamera = workspace.CurrentCamera
+local lplr = playersService.LocalPlayer
+local vape = shared.vape
+local entitylib = vape.Libraries.entity
+local targetinfo = vape.Libraries.targetinfo
+local sessioninfo = vape.Libraries.sessioninfo
+local whitelist = vape.Libraries.whitelist
+local kobalt = {}
+
+local vapeEvents = setmetatable({}, {
+	__index = function(self, index)
+		self[index] = Instance.new('BindableEvent')
+		return self[index]
+	end
+})
+
+local function isFriend(plr, recolor)
+	if vape.Categories.Friends.Options['Use friends'].Enabled then
+		local friend = table.find(vape.Categories.Friends.ListEnabled, plr.Name) and true
+		if recolor then
+			friend = friend and vape.Categories.Friends.Options['Recolor visuals'].Enabled
+		end
+		return friend
+	end
+	return nil
+end
+
+run(function()
+	-- KOBALT uses a Scriptable camera; WorldToViewportPoint returns onScreen=false for valid positions.
+	-- The local_loadstring patch already corrects this via rootPos.Z > 0 checks.
+
+	-- Team check: KOBALT sets a TeamId attribute on each character.
+	entitylib.targetCheck = function(entity)
+		if entity.NPC then return true end
+		if isFriend(entity.Player) then return false end
+		if not select(2, whitelist:get(entity.Player)) then return false end
+		local myTeam = lplr.Character and lplr.Character:GetAttribute('TeamId')
+		if myTeam == nil then return true end
+		local theirTeam = entity.Character and entity.Character:GetAttribute('TeamId')
+		return theirTeam ~= myTeam
+	end
+
+	entitylib.refresh()
+end)
+
+for _, v in {'Killaura', 'Reach', 'Velocity', 'AutoClicker', 'NoClickDelay', 'TriggerBot', 'Spider', 'NoSlowdown', 'KeepSprint', 'SafeWalk', 'Parkour', 'MouseTP', 'Disabler', 'HumSpoofer', 'AntiRagdoll', 'TargetStrafe', 'Desync', 'Invisible', 'Jesus', 'Swim', 'MurderMystery'} do
+	vape:Remove(v)
+end
+
+local kills = sessioninfo:AddItem('Kills')
+local deaths = sessioninfo:AddItem('Deaths')
+local games = sessioninfo:AddItem('Games')
+local wins = sessioninfo:AddItem('Wins')
+
+run(function()
+	vape:Clean(lplr.PlayerGui.ChildAdded:Connect(function(obj)
+		if obj.Name == 'MatchResultsScreen' or obj.Name == 'ResultsScreen' then
+			local label = obj:FindFirstChildWhichIsA('TextLabel', true)
+			if label then
+				label:GetPropertyChangedSignal('Text'):Wait()
+				vapeEvents.MatchEnded:Fire(label.Text:lower():find('win') or label.Text:lower():find('victory'))
+			end
+		end
+	end))
+
+	vape:Clean(vapeEvents.MatchEnded.Event:Connect(function(won)
+		if won then wins:Increment() end
+	end))
+end)
+
+-- ===== Combat/GunMods.lua =====
+do
+local relocated = cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES.Systems
+local Ballistics, WeaponStats, CameraService
+local loaded = pcall(function()
+	local weapons = relocated.Gameplay.WeaponSystem.SystemPackage
+	Ballistics = require(weapons.Ballistics)
+	WeaponStats = require(weapons.WeaponStats)
+end)
+pcall(function()
+	CameraService = require(relocated.Presentation.CameraSystem.SystemPackage.CameraClientService)
+end)
+
+-- Used to reach the live, already-equipped stats table. Failure must not block other mods.
+local getLiveStats
+pcall(function()
+	if not WeaponService then
+		WeaponService = require(relocated.Gameplay.WeaponSystem.SystemPackage.WeaponClientService)
+	end
+	getLiveStats = WeaponService.getStats
+end)
+
+local original = loaded and {cone = Ballistics.cone, position = Ballistics.position, elevate = Ballistics.elevate} or {}
+local cameraOriginal = CameraService and {addRecoil = CameraService.addRecoil, kick = CameraService.kick, shake = CameraService.shake} or {}
+local STAT_KEYS = {'recoil', 'aimPunch', 'v0', 'drag', 'sway', 'equipTime', 'adsTime', 'tbs', 'tbsByMode'}
+local savedStats = {}
+local flags = {spread = false, recoil = false, drop = false, flinch = false, instant = false, sway = false, equip = false, ads = false, rate = 1, bloom = false}
+local ready = false
+local GunMods, NoSpread, NoRecoil, NoDrop, NoFlinch, NoSway, InstantEquip, InstantADS, InstantBullet, FireRate, NoBloom, Zeroing
+
+-- Also used for Zeroing slider
+local WeaponService
+pcall(function()
+	WeaponService = require(relocated.Gameplay.WeaponSystem.SystemPackage.WeaponClientService)
+end)
+
+local function noop() end
+
+local function zeroRecoil(recoil)
+	local zeroed = table.clone(recoil)
+	zeroed.V, zeroed.H, zeroed.Kick, zeroed.Bias, zeroed.Random, zeroed.KickMul = 0, 0, 0, 0, 0, 0
+	-- WeaponClientService type-guards both of these (`#Recoil.Up > 0` / `#Recoil.Pattern > 0`)
+	-- before `patternAt`, so clearing them is safe.
+	zeroed.Pattern, zeroed.Up = {}, {}
+	return zeroed
+end
+
+local function scaleTable(saved, fn)
+	if type(saved) == 'number' then
+		return fn(saved)
+	elseif type(saved) == 'table' then
+		local copy = table.clone(saved)
+		for key, value in pairs(copy) do
+			if type(value) == 'number' then
+				copy[key] = fn(value)
+			end
+		end
+		return copy
+	end
+	return saved
+end
+
+local function patch(stats)
+	if type(stats) ~= 'table' then return end
+	local saved = savedStats[stats]
+	if not saved then
+		saved = {}
+		for _, key in STAT_KEYS do
+			saved[key] = stats[key]
+		end
+		savedStats[stats] = saved
+	end
+	-- Snapshot spread table on first encounter (it's a nested table, needs a clone)
+	if not saved.spread and type(stats.spread) == 'table' then
+		saved.spread = table.clone(stats.spread)
+	end
+	-- Restore only the keys we snapshot; the stats table carries many fields we never touch
+	-- (zoom, optic, damage...) and clearing it would break the weapon.
+	for _, key in STAT_KEYS do
+		stats[key] = saved[key]
+	end
+	-- Restore spread to pristine before applying any mod
+	if saved.spread then
+		stats.spread = table.clone(saved.spread)
+	end
+	if flags.recoil and saved.recoil then
+		stats.recoil = zeroRecoil(saved.recoil)
+		stats.aimPunch = 0
+	end
+	-- NoBloom: zero Bloom (amount added per shot) and BloomMax (ceiling).
+	-- t_4.bloom += spread.Bloom each shot; with Bloom=0 it never grows. BloomMax=0 also clamps any
+	-- residual accumulation to 0 on the next shot's min() call.
+	if flags.bloom and stats.spread then
+		stats.spread.Bloom = 0
+		stats.spread.BloomMax = 0
+	end
+	if flags.instant and saved.v0 then
+		stats.v0, stats.drag = 100000, 0
+	end
+	if flags.sway and saved.sway then stats.sway = 0 end
+	if flags.equip and saved.equipTime then stats.equipTime = 0 end
+	if flags.ads and saved.adsTime then stats.adsTime = 0 end
+	if flags.rate > 1 then
+		-- ponytail: WeaponStats folds attachment modifiers into the value it returns, so dividing a
+		-- modded gun's tbs by the fire rate stacks with those modifiers instead of replacing them.
+		stats.tbs = scaleTable(saved.tbs, function(v) return v / flags.rate end)
+		stats.tbsByMode = scaleTable(saved.tbsByMode, function(v) return v / flags.rate end)
+	end
+end
+
+-- Root hook: WeaponStats.get is memoised per attachment set (sig = id|Muzzle|Grip|Optic|Mag|Stock),
+-- so patching only `get(id)` leaves the equipped, attachment-keyed table untouched and every toggle
+-- silently does nothing while wearing attachments. Wrapping get() patches each table as the game
+-- first asks for it, with no polling and no need to rebuild the sig ourselves.
+local originalGet = loaded and WeaponStats.get
+if originalGet then
+	WeaponStats.get = function(id, attachments)
+		local stats = originalGet(id, attachments)
+		if ready then patch(stats) end
+		return stats
+	end
+end
+
+local function applyFunctions()
+	Ballistics.cone = flags.spread and function(dir) return dir end or original.cone
+	if flags.drop then
+		Ballistics.position = function(origin, dir, v0, drag, t)
+			local drop = original.position(origin, Vector3.zero, v0, drag, t) - origin
+			return original.position(origin, dir, v0, drag, t) - drop
+		end
+		Ballistics.elevate = function(dir) return dir end
+	else
+		Ballistics.position = original.position
+		Ballistics.elevate = original.elevate
+	end
+	if CameraService then
+		CameraService.addRecoil = flags.recoil and noop or cameraOriginal.addRecoil
+		CameraService.kick = flags.recoil and noop or cameraOriginal.kick
+		CameraService.shake = flags.flinch and noop or cameraOriginal.shake
+	end
+end
+
+local function applyAll()
+	if not (loaded and ready) then return end
+	local on = GunMods.Enabled
+	flags = {
+		spread = on and NoSpread.Enabled or false,
+		recoil = on and NoRecoil.Enabled or false,
+		drop = on and NoDrop.Enabled or false,
+		flinch = on and NoFlinch.Enabled or false,
+		instant = on and InstantBullet.Enabled or false,
+		sway = on and NoSway.Enabled or false,
+		equip = on and InstantEquip.Enabled or false,
+		ads = on and InstantADS.Enabled or false,
+		rate = on and FireRate.Value or 1,
+		bloom = on and NoBloom.Enabled or false
+	}
+	applyFunctions()
+	-- A weapon equipped before we loaded never went through our get() wrapper, so patch it directly.
+	if getLiveStats then
+		pcall(function() patch(getLiveStats()) end)
+	end
+	-- Re-apply to every table we have already seen (toggling off must restore them).
+	for stats in pairs(savedStats) do
+		patch(stats)
+	end
+end
+
+GunMods = vape.Categories.Combat:CreateModule({
+	Name = 'Gun Mods',
+	Function = function()
+		applyAll()
+	end,
+	Tooltip = 'Client-side weapon tweaks'
+})
+NoSpread = GunMods:CreateToggle({Name = 'No Spread', Function = applyAll})
+NoRecoil = GunMods:CreateToggle({Name = 'No Recoil', Function = applyAll, Tooltip = 'Zeroes weapon recoil and camera kick'})
+NoDrop = GunMods:CreateToggle({Name = 'No Drop', Function = applyAll})
+NoFlinch = GunMods:CreateToggle({Name = 'No Flinch', Function = applyAll, Tooltip = 'Removes camera shake when you take damage'})
+NoSway = GunMods:CreateToggle({Name = 'No Sway', Function = applyAll})
+InstantEquip = GunMods:CreateToggle({Name = 'Instant Equip', Function = applyAll})
+InstantADS = GunMods:CreateToggle({Name = 'Instant ADS', Function = applyAll})
+InstantBullet = GunMods:CreateToggle({Name = 'Instant Bullet', Function = applyAll})
+FireRate = GunMods:CreateSlider({
+	Name = 'Fire Rate',
+	Min = 1,
+	Max = 3,
+	Decimal = 10,
+	Default = 1,
+	Function = applyAll,
+	Suffix = 'x'
+})
+NoBloom = GunMods:CreateToggle({
+	Name = 'No Bloom',
+	Function = applyAll,
+	Tooltip = 'Prevents spread from growing during sustained fire'
+})
+Zeroing = GunMods:CreateSlider({
+	Name = 'Zeroing',
+	Min = 25,
+	Max = 800,
+	Default = 100,
+	Suffix = 'm',
+	Tooltip = 'Bullet drop compensation distance',
+	Function = function(val)
+		if GunMods.Enabled and WeaponService and type(WeaponService.setZeroing) == 'function' then
+			pcall(WeaponService.setZeroing, val)
+		end
+	end
+})
+ready = true
+applyAll()
+end
+
+-- ===== Combat/SilentAim.lua =====
+do
+local SilentAim
+local Target
+local Range
+local HitChance
+local CircleColor
+local CircleTransparency
+local CircleFilled
+local CircleObject
+local Wallbang
+local AimTorso
+local Debug
+local namecallHook
+local rollUntil = 0
+local rollPass = false
+
+local FALLBACK_SPEED = 2222
+local weaponService
+pcall(function()
+	weaponService = require(cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES.Systems.Gameplay.WeaponSystem.SystemPackage.WeaponClientService)
+end)
+
+local function bulletSpeed()
+	local stats = weaponService and weaponService.getStats()
+	local v0 = stats and stats.v0
+	return type(v0) == 'number' and v0 > 1 and v0 or FALLBACK_SPEED
+end
+
+local function getMousePosition()
+	if inputService.TouchEnabled then
+		return gameCamera.ViewportSize / 2
+	end
+	return inputService:GetMouseLocation()
+end
+
+local function isEnemy(ent)
+	if not ent.Character then return false end
+	if ent.NPC then return true end
+	if not ent.Player then return false end
+	local myTeam = lplr.Character and lplr.Character:GetAttribute('TeamId')
+	if myTeam == nil then return ent.Targetable end
+	local theirTeam = ent.Character:GetAttribute('TeamId')
+	if theirTeam == nil then return ent.Targetable end
+	return theirTeam ~= myTeam
+end
+
+-- Must be declared before getTarget and leadPosition (Lua lexical scoping: closures
+-- can only close over locals that exist at the point the function is defined).
+local function targetPart(ent)
+	if AimTorso and AimTorso.Enabled then
+		local torso = ent.Character and ent.Character:FindFirstChild('Torso')
+		if torso then return torso end
+	end
+	return ent.Head
+end
+
+local function getTarget()
+	local mouse = getMousePosition()
+	local best, bestDist
+	for _, ent in entitylib.List do
+		if ent.Character == lplr.Character then continue end
+		if not ent.Head or not ent.RootPart then continue end
+		if ent.Alive == false then continue end
+		if ent.NPC and not Target.NPCs.Enabled then continue end
+		if ent.Player and not Target.Players.Enabled then continue end
+		if not isEnemy(ent) then continue end
+		local part = targetPart(ent)
+		local pos, vis = gameCamera:WorldToViewportPoint(part.Position)
+		if not vis and pos.Z <= 0 then continue end
+		local dist = (Vector2.new(pos.X, pos.Y) - mouse).Magnitude
+		if dist <= Range.Value and (not bestDist or dist < bestDist) then
+			best, bestDist = ent, dist
+		end
+	end
+	return best
+end
+
+local function rollPassed()
+	local now = os.clock()
+	if now >= rollUntil then
+		rollPass = math.random() * 100 <= HitChance.Value
+		rollUntil = now + 0.25
+	end
+	return rollPass
+end
+
+local function leadPosition(ent, origin)
+	local part = targetPart(ent)
+	local pos = part and part.Position or ent.Head.Position
+	local velocity = ent.RootPart.AssemblyLinearVelocity
+	local flight = (pos - origin).Magnitude / bulletSpeed()
+	return pos + velocity * flight
+end
+
+-- ── Wallbang ─────────────────────────────────────────────────────────────────
+local realOrigPT
+local wallbangActive = false
+
+local function belongsToEntity(part)
+	local model = part:FindFirstAncestorOfClass('Model')
+	while model do
+		if entitylib.getEntity(model) then return true end
+		model = model:FindFirstAncestorOfClass('Model')
+	end
+	return false
+end
+
+pcall(function()
+	-- No cloneref: maximise chance of matching WeaponClientService's require cache.
+	local hitboxModule = require(game:GetService('ReplicatedStorage').RELOCATED_MODULES.Systems.Gameplay.WeaponSystem.SystemPackage.Hitbox)
+	local origPT = hitboxModule.passThrough
+	realOrigPT = hookfunction(origPT, function(part)
+		if not wallbangActive then return realOrigPT(part) end
+		if realOrigPT(part) then return true end          -- dead / eliminated / VehSoft
+		if typeof(part) ~= 'Instance' or not part:IsA('BasePart') then return false end
+		-- Keep vehicle chassis solid so drivers can't be shot through it.
+		local vehicles = workspace:FindFirstChild('Vehicles')
+		if vehicles and part:IsDescendantOf(vehicles) then return false end
+		-- Entity body parts block so the hit resolves correctly on the entity.
+		return not belongsToEntity(part)
+	end)
+end)
+
+local function setWallbang(on)
+	if on and not realOrigPT then
+		vape:CreateNotification('Wallbang', 'Hitbox hook unavailable, wallbang inactive', 8, 'alert')
+	end
+	wallbangActive = on and realOrigPT ~= nil
+end
+
+-- ── Aim-ray hook ─────────────────────────────────────────────────────────────
+-- The weapon aim ray: workspace:Raycast(camPos + dir*k, dir*3000, FilterParams)
+-- Magnitude >= 2000 and direction roughly aligned with the camera.
+-- Skydive/movement ground-detection rays point almost straight down (Y < -0.85)
+-- and use CollisionGroup="BodyRay" params; we exclude them by direction alone.
+
+local AIM_RAY_MIN = 2000
+
+local function isAimRay(direction)
+	if typeof(direction) ~= 'Vector3' then return false end
+	if direction.Magnitude < AIM_RAY_MIN then return false end
+	-- Reject downward rays fired by movement/parachute systems.
+	-- Weapon aim rays follow the camera; freefall detection points straight down.
+	if direction.Unit.Y < -0.85 then return false end
+	return true
+end
+
+local function hookRaycast()
+	namecallHook = hookmetamethod(workspace, '__namecall', function(self, ...)
+		if self ~= workspace or getnamecallmethod() ~= 'Raycast' then
+			return namecallHook(self, ...)
+		end
+		local origin, direction, params = ...
+		if not isAimRay(direction) or not params then
+			return namecallHook(self, ...)
+		end
+		if SilentAim.Enabled and rollPassed() then
+			local ent = getTarget()
+			if ent then
+				targetinfo.Targets[ent] = os.clock() + 1
+				local aimPoint = leadPosition(ent, origin)
+				local toTarget = aimPoint - origin
+				if toTarget.Magnitude > 0.01 then
+					-- Origin shift: place the ray 2 studs in front of the target so it hits
+					-- through any wall. The 2.5-stud magnitude is below AIM_RAY_MIN (2000) so
+					-- this call is not re-intercepted by this hook again.
+					local shiftedOrigin = aimPoint - toTarget.Unit * 2
+					local shiftedDir   = toTarget.Unit * 2.5
+					if Debug.Enabled then
+						print('[KOBALT] silent aim -> '..(ent.Player and ent.Player.Name or 'npc')..' distance '..string.format('%.0f', toTarget.Magnitude))
+					end
+					return namecallHook(self, shiftedOrigin, shiftedDir, params)
+				end
+			end
+		end
+		return namecallHook(self, ...)
+	end)
+end
+
+SilentAim = vape.Categories.Combat:CreateModule({
+	Name = 'SilentAim',
+	Function = function(callback)
+		if CircleObject then
+			CircleObject.Visible = callback
+		end
+		setWallbang(callback and Wallbang and Wallbang.Enabled)
+		if callback then
+			repeat
+				if CircleObject then
+					CircleObject.Position = getMousePosition()
+				end
+				task.wait()
+			until not SilentAim.Enabled
+		end
+	end,
+	ExtraText = function()
+		return 'KOBALT'
+	end,
+	Tooltip = 'Silently adjusts your aim towards the enemy'
+})
+Target = SilentAim:CreateTargets({Players = true})
+Range = SilentAim:CreateSlider({
+	Name = 'Range',
+	Min = 1,
+	Max = 1000,
+	Default = 250,
+	Function = function(val)
+		if CircleObject then
+			CircleObject.Radius = val
+		end
+	end,
+	Suffix = function()
+		return 'px'
+	end
+})
+HitChance = SilentAim:CreateSlider({
+	Name = 'Hit Chance',
+	Min = 0,
+	Max = 100,
+	Default = 85,
+	Suffix = '%'
+})
+Wallbang = SilentAim:CreateToggle({
+	Name = 'Wallbang',
+	Function = function(callback)
+		setWallbang(SilentAim.Enabled and callback)
+	end,
+	Tooltip = 'Bullets pass through walls — only enemy bodies stop them'
+})
+AimTorso = SilentAim:CreateToggle({
+	Name = 'Aim Torso',
+	Tooltip = 'Target the torso instead of the head; more consistent on moving targets'
+})
+SilentAim:CreateToggle({
+	Name = 'Range Circle',
+	Function = function(callback)
+		if callback then
+			CircleObject = Drawing.new('Circle')
+			CircleObject.Filled = CircleFilled.Enabled
+			CircleObject.Color = Color3.fromHSV(CircleColor.Hue, CircleColor.Sat, CircleColor.Value)
+			CircleObject.Position = getMousePosition()
+			CircleObject.Radius = Range.Value
+			CircleObject.NumSides = 100
+			CircleObject.Transparency = 1 - CircleTransparency.Value
+			CircleObject.Visible = SilentAim.Enabled
+		else
+			pcall(function()
+				CircleObject.Visible = false
+				CircleObject:Remove()
+			end)
+			CircleObject = nil
+		end
+		CircleColor.Object.Visible = callback
+		CircleTransparency.Object.Visible = callback
+		CircleFilled.Object.Visible = callback
+	end
+})
+CircleColor = SilentAim:CreateColorSlider({
+	Name = 'Circle Color',
+	Function = function(hue, sat, val)
+		if CircleObject then
+			CircleObject.Color = Color3.fromHSV(hue, sat, val)
+		end
+	end,
+	Darker = true,
+	Visible = false
+})
+CircleTransparency = SilentAim:CreateSlider({
+	Name = 'Transparency',
+	Min = 0,
+	Max = 1,
+	Decimal = 10,
+	Default = 0.5,
+	Function = function(val)
+		if CircleObject then
+			CircleObject.Transparency = 1 - val
+		end
+	end,
+	Darker = true,
+	Visible = false
+})
+CircleFilled = SilentAim:CreateToggle({
+	Name = 'Circle Filled',
+	Function = function(callback)
+		if CircleObject then
+			CircleObject.Filled = callback
+		end
+	end,
+	Darker = true,
+	Visible = false
+})
+
+Debug = vape.Categories.Combat:CreateModule({
+	Name = 'KOBALT Debug',
+	Function = function()
+	end,
+	Tooltip = 'Prints silent aim hits to the console'
+})
+
+hookRaycast()
+if Debug.Enabled then print('[KOBALT] raycast hook installed') end
+end
+
+-- ===== Combat/BulletTracers.lua =====
+do
+-- Bullet tracers via a secondary workspace.__namecall hook.
+-- Hooks chain: BulletTracers wraps whatever hook is currently on __namecall (SilentAim or the
+-- original). The result is the actual post-modified raycast return value -- we see where the
+-- bullet went, not where the camera aimed.
+
+local btHook
+local tracerFolder
+
+local function ensureFolder()
+	if tracerFolder and tracerFolder.Parent then return tracerFolder end
+	tracerFolder = workspace:FindFirstChild('__vapeTracers') or Instance.new('Folder')
+	tracerFolder.Name = '__vapeTracers'
+	tracerFolder.Parent = workspace
+	return tracerFolder
+end
+
+local function spawnTracer(origin, hitPos, color, coreWidth, glowWidth, fadeTime)
+	local folder = ensureFolder()
+	local dir = hitPos - origin
+	local dist = dir.Magnitude
+	if dist < 1 then return end
+	local mid = origin + dir / 2
+	local cf = CFrame.new(mid, hitPos)
+
+	-- Core: thin bright line
+	local core = Instance.new('Part')
+	core.Name = 'TracerCore'
+	core.Size = Vector3.new(coreWidth, coreWidth, dist)
+	core.CFrame = cf
+	core.Material = Enum.Material.Neon
+	core.Color = color
+	core.Transparency = 0
+	core.Anchored = true
+	core.CanCollide = false
+	core.CastShadow = false
+	core.Parent = folder
+
+	-- Glow: wider soft halo around the core
+	local glow = Instance.new('Part')
+	glow.Name = 'TracerGlow'
+	glow.Size = Vector3.new(glowWidth, glowWidth, dist)
+	glow.CFrame = cf
+	glow.Material = Enum.Material.Neon
+	glow.Color = color
+	glow.Transparency = 0.55
+	glow.Anchored = true
+	glow.CanCollide = false
+	glow.CastShadow = false
+	glow.Parent = folder
+
+	-- Fade out and clean up
+	task.spawn(function()
+		local start = os.clock()
+		repeat
+			local t = math.clamp((os.clock() - start) / fadeTime, 0, 1)
+			core.Transparency = t
+			glow.Transparency = 0.55 + t * 0.45
+			task.wait()
+		until t >= 1
+		core:Destroy()
+		glow:Destroy()
+	end)
+end
+
+local AIM_RAY_MIN = 2000
+
+local BulletTracers, TracerColor, CoreWidth, GlowWidth, FadeTime, MissTracers
+
+BulletTracers = vape.Categories.Render:CreateModule({
+	Name = 'Bullet Tracers',
+	Function = function(callback)
+		if not callback and tracerFolder then
+			tracerFolder:ClearAllChildren()
+		end
+	end,
+	ExtraText = function() return 'KOBALT' end,
+	Tooltip = 'Renders a glowing 3D tracer for each shot you fire'
+})
+TracerColor = BulletTracers:CreateColorSlider({
+	Name = 'Tracer Color',
+	Function = function() end
+})
+CoreWidth = BulletTracers:CreateSlider({
+	Name = 'Core Width',
+	Min = 1,
+	Max = 10,
+	Default = 3,
+	Decimal = 10,
+	Suffix = 'cm'
+})
+GlowWidth = BulletTracers:CreateSlider({
+	Name = 'Glow Width',
+	Min = 1,
+	Max = 20,
+	Default = 8,
+	Decimal = 10,
+	Suffix = 'cm'
+})
+FadeTime = BulletTracers:CreateSlider({
+	Name = 'Fade Time',
+	Min = 1,
+	Max = 20,
+	Default = 4,
+	Decimal = 10,
+	Suffix = '0ms'
+})
+MissTracers = BulletTracers:CreateToggle({
+	Name = 'Miss Tracers',
+	Tooltip = 'Show a faint tracer when the shot hits nothing'
+})
+
+-- Install hook unconditionally after module vars are ready.
+-- Chains on top of whatever hook is already installed (SilentAim or original).
+btHook = hookmetamethod(workspace, '__namecall', function(self, ...)
+	-- Cache method name before the chain call in case the context is consumed.
+	local method = getnamecallmethod()
+	local result = btHook(self, ...)
+	if not BulletTracers.Enabled or self ~= workspace or method ~= 'Raycast' then
+		return result
+	end
+	local origin, direction = ...
+	if typeof(direction) ~= 'Vector3' or direction.Magnitude < AIM_RAY_MIN then
+		return result
+	end
+	-- Reject downward physics/fall-detection rays (same filter as SilentAim).
+	-- Skydiving ground-check rays point almost straight down (Y < -0.85); weapon
+	-- aim rays follow the camera and are never this steep.
+	if direction.Unit.Y < -0.85 then return result end
+	local h, s, v = TracerColor.Hue, TracerColor.Sat, TracerColor.Value
+	local color = Color3.fromHSV(h or 0.6, s or 1, v or 1)
+	local cw = (CoreWidth.Value or 3) / 100
+	local gw = (GlowWidth.Value or 8) / 100
+	local ft = (FadeTime.Value or 4) / 10
+	if result then
+		task.spawn(spawnTracer, origin, result.Position, color, cw, gw, ft)
+	elseif MissTracers and MissTracers.Enabled then
+		local missEnd = origin + direction.Unit * AIM_RAY_MIN
+		task.spawn(spawnTracer, origin, missEnd, Color3.fromHSV(h or 0.6, (s or 1) * 0.4, v or 1), cw * 0.5, gw * 0.5, ft * 0.6)
+	end
+	return result
+end)
+end
+
+-- ===== Combat/HitConfirm.lua =====
+do
+-- Hit confirmation flash: draws a brief crosshair burst whenever a hit registers.
+-- Uses WeaponClientService.HitMarker (Signal) which fires on every confirmed hit.
+
+local relocated = cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES.Systems
+local WeaponService
+pcall(function()
+	WeaponService = require(relocated.Gameplay.WeaponSystem.SystemPackage.WeaponClientService)
+end)
+
+local HitConfirm, FlashColor, FlashSize, FlashThickness, FlashDuration
+
+local lines = {}
+local function destroyLines()
+	for _, l in ipairs(lines) do
+		pcall(function() l:Remove() end)
+	end
+	lines = {}
+end
+
+local function flash()
+	if not (HitConfirm and HitConfirm.Enabled) then return end
+	destroyLines()
+	local vp = workspace.CurrentCamera.ViewportSize
+	local cx, cy = vp.X / 2, vp.Y / 2
+	local size = FlashSize.Value
+	local thick = FlashThickness.Value
+	local h, s, v = FlashColor.Hue, FlashColor.Sat, FlashColor.Value
+	local color = Color3.fromHSV(h or 0, s or 0, v or 1)
+	local gap = size * 0.3
+
+	-- 4 lines: top, bottom, left, right
+	local offsets = {
+		{Vector2.new(0, -(gap)), Vector2.new(0, -(gap + size))},
+		{Vector2.new(0,  (gap)), Vector2.new(0,  (gap + size))},
+		{Vector2.new(-(gap), 0), Vector2.new(-(gap + size), 0)},
+		{Vector2.new( (gap), 0), Vector2.new( (gap + size), 0)},
+	}
+	for _, o in ipairs(offsets) do
+		local line = Drawing.new('Line')
+		line.From = Vector2.new(cx + o[1].X, cy + o[1].Y)
+		line.To = Vector2.new(cx + o[2].X, cy + o[2].Y)
+		line.Color = color
+		line.Thickness = thick
+		line.Transparency = 1
+		line.Visible = true
+		lines[#lines + 1] = line
+	end
+
+	local duration = FlashDuration.Value / 10
+	task.spawn(function()
+		local start = os.clock()
+		repeat
+			local t = math.clamp((os.clock() - start) / duration, 0, 1)
+			for _, l in ipairs(lines) do
+				pcall(function() l.Transparency = 1 - t end)
+			end
+			task.wait()
+		until t >= 1
+		destroyLines()
+	end)
+end
+
+HitConfirm = vape.Categories.Combat:CreateModule({
+	Name = 'Hit Confirm',
+	Function = function(callback)
+		if not callback then destroyLines() end
+	end,
+	ExtraText = function() return 'KOBALT' end,
+	Tooltip = 'Flashes a crosshair burst on confirmed hits'
+})
+FlashColor = HitConfirm:CreateColorSlider({Name = 'Color', Function = function() end})
+FlashSize = HitConfirm:CreateSlider({
+	Name = 'Size',
+	Min = 5,
+	Max = 40,
+	Default = 15,
+	Decimal = 1,
+	Suffix = 'px'
+})
+FlashThickness = HitConfirm:CreateSlider({
+	Name = 'Thickness',
+	Min = 1,
+	Max = 5,
+	Default = 2,
+	Decimal = 10,
+	Suffix = 'px'
+})
+FlashDuration = HitConfirm:CreateSlider({
+	Name = 'Duration',
+	Min = 1,
+	Max = 10,
+	Default = 3,
+	Decimal = 10,
+	Suffix = '0ms'
+})
+
+if WeaponService and WeaponService.HitMarker then
+	vape:Clean(WeaponService.HitMarker:Connect(flash))
+end
+end
+
+-- ===== Blatant/MovementMods.lua =====
+do
+local movementPackage = cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES.Systems.Gameplay.MovementSystem.SystemPackage
+local MovementConfig, MovementService
+local movementLoaded = pcall(function()
+	MovementConfig = require(movementPackage.MovementConfig)
+	MovementService = require(movementPackage.MovementClientService)
+end)
+
+local function deepClone(source)
+	local copy = {}
+	for key, value in pairs(source) do
+		copy[key] = type(value) == 'table' and deepClone(value) or value
+	end
+	return copy
+end
+
+local function restoreInto(target, source)
+	for key, value in pairs(source) do
+		if type(value) == 'table' and type(target[key]) == 'table' then
+			restoreInto(target[key], value)
+		else
+			target[key] = value
+		end
+	end
+end
+
+-- Never scale in place. Deriving from the pristine snapshot each time makes the result idempotent,
+-- so a Vape reload (the loader re-injects on teleport) can no longer stack multipliers into the
+-- config -- that compounding is what fed the server movement guard.
+-- UsingItem is deliberately excluded: MovementClientService caps speed at `math.min(speed,
+-- Speeds.UsingItem)` while the UsingItem attribute is set (healing/consuming), so scaling it would
+-- make a stationary player read as moving at 1.5x+ the intended rate.
+local function scaleCopy(source, mult, skip)
+	local copy = deepClone(source)
+	if mult == 1 then return copy end
+	local function walk(tbl)
+		for key, value in pairs(tbl) do
+			if type(value) == 'table' then
+				walk(value)
+			elseif type(value) == 'number' and not skip[key] then
+				tbl[key] = value * mult
+			end
+		end
+	end
+	walk(copy)
+	return copy
+end
+local NEVER_SCALE = {BackwardFactor = true, UsingItem = true, MinToSprint = true, ResumeAt = true}
+
+local movementSaved = movementLoaded and {
+	speeds = deepClone(MovementConfig.Speeds),
+	sprintByClass = deepClone(MovementConfig.SprintByClass),
+	stamina = deepClone(MovementConfig.Stamina),
+	jumpCooldown = MovementConfig.JumpCooldown,
+	leanRequire = MovementConfig.Lean.RequireWeapon,
+	drain = MovementService.drainStamina,
+	setStance = MovementService.setStance
+}
+
+-- The module cache survives a Vape reload, and a reload re-runs this file while the previous edits
+-- are still applied -- so the snapshot above can capture already-modded values and "restoring" would
+-- restore the cheat. If the live config disagrees with a previously stored pristine copy, the stored
+-- copy is the real original; trust it.
+local pristineKey = '__vapeOriginalMovementConfig'
+if movementLoaded then
+	local pristine = shared[pristineKey]
+	if type(pristine) == 'table' then
+		movementSaved.speeds = pristine.speeds
+		movementSaved.sprintByClass = pristine.sprintByClass
+		movementSaved.stamina = pristine.stamina
+		movementSaved.jumpCooldown = pristine.jumpCooldown
+		movementSaved.leanRequire = pristine.leanRequire
+	else
+		shared[pristineKey] = {
+			speeds = movementSaved.speeds,
+			sprintByClass = movementSaved.sprintByClass,
+			stamina = movementSaved.stamina,
+			jumpCooldown = movementSaved.jumpCooldown,
+			leanRequire = movementSaved.leanRequire
+		}
+	end
+end
+local movementReady = false
+local MovementMods, InfiniteStamina, NoAdsSlowdown, NoJumpCooldown, LeanAnywhere, SpeedBoost, InstantDrop, ProneAnywhere
+
+local function applyMovement()
+	if not (movementLoaded and movementReady) then return end
+	local config = MovementConfig
+	local rate = MovementMods.Enabled and SpeedBoost.Value or 1
+
+	-- Everything derives from the pristine snapshot, so applying twice is a no-op instead of a stack.
+	config.Speeds = scaleCopy(movementSaved.speeds, rate, NEVER_SCALE)
+	config.SprintByClass = scaleCopy(movementSaved.sprintByClass, rate, NEVER_SCALE)
+	config.Stamina = deepClone(movementSaved.stamina)
+	config.JumpCooldown = movementSaved.jumpCooldown
+	config.Lean.RequireWeapon = movementSaved.leanRequire
+	MovementService.drainStamina = movementSaved.drain
+	MovementService.setStance = movementSaved.setStance
+	if not MovementMods.Enabled then return end
+
+	if NoAdsSlowdown.Enabled then
+		config.Speeds.Aim = config.Speeds.Stand.Run
+		config.Speeds.AimCrouch = config.Speeds.Crouch.Run
+	end
+	if InfiniteStamina.Enabled then
+		local stamina = config.Stamina
+		stamina.SprintDrain, stamina.SwimSprintDrain, stamina.JumpCost = 0, 0, 0
+		for kind in pairs(stamina.VaultCost) do
+			stamina.VaultCost[kind] = 0
+		end
+		MovementService.drainStamina = function() end
+	end
+	if NoJumpCooldown.Enabled then config.JumpCooldown = 0 end
+	if LeanAnywhere.Enabled then config.Lean.RequireWeapon = false end
+	if ProneAnywhere.Enabled then
+		local savedSetStance = movementSaved.setStance
+		MovementService.setStance = function(stance, ...)
+			savedSetStance(stance, ...)
+			-- canProne may block the transition; force the attribute so the server sees Prone regardless.
+			if stance == 'Prone' then
+				local char = lplr.Character
+				if char then char:SetAttribute('Stance', 'Prone') end
+			end
+		end
+	end
+end
+
+MovementMods = vape.Categories.Blatant:CreateModule({
+	Name = 'Movement Mods',
+	Function = function()
+		applyMovement()
+	end,
+	Tooltip = 'Edits the game\'s movement config. Speed is capped inside the server guard tolerance.'
+})
+InfiniteStamina = MovementMods:CreateToggle({Name = 'Infinite Stamina', Function = applyMovement})
+NoAdsSlowdown = MovementMods:CreateToggle({Name = 'No ADS Slowdown', Function = applyMovement})
+NoJumpCooldown = MovementMods:CreateToggle({Name = 'No Jump Cooldown', Function = applyMovement})
+LeanAnywhere = MovementMods:CreateToggle({Name = 'Lean Without Weapon', Function = applyMovement})
+ProneAnywhere = MovementMods:CreateToggle({Name = 'Prone Anywhere', Function = applyMovement, Tooltip = 'Bypasses the geometry checks that normally block going prone'})
+SpeedBoost = MovementMods:CreateSlider({
+	Name = 'Speed',
+	Min = 1,
+	Max = 1.5,
+	Decimal = 100,
+	Default = 1,
+	Function = applyMovement,
+	Suffix = 'x'
+})
+InstantDrop = MovementMods:CreateToggle({
+	Name = 'Instant Drop',
+	Function = function(callback)
+		if not callback then return end
+		repeat
+			local char = lplr.Character
+			local root = char and char:FindFirstChild('HumanoidRootPart')
+			if root then
+				local vy = root.AssemblyLinearVelocity.Y
+				local inDeploy = char:GetAttribute('Deploy')
+				if vy < -80 or inDeploy then
+					local rcParams = RaycastParams.new()
+					rcParams.FilterDescendantsInstances = {char}
+					rcParams.FilterType = Enum.RaycastFilterType.Exclude
+					local result = workspace:Raycast(root.Position, Vector3.new(0, -5000, 0), rcParams)
+					if result then
+						root.CFrame = CFrame.new(result.Position + Vector3.new(0, 3, 0))
+					end
+					task.wait(3)
+				end
+			end
+			task.wait(0.1)
+		until not InstantDrop.Enabled
+	end,
+	Tooltip = 'Automatically teleports to ground when falling fast (>80 studs/s) or during skydive'
+})
+movementReady = true
+end
+
+-- ===== Utility/MoveStateGovernor.lua =====
+do
+local relocated = cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES
+local MovementConfig
+local loaded = pcall(function()
+	MovementConfig = require(relocated.Systems.Gameplay.MovementSystem.SystemPackage.MovementConfig)
+end)
+
+--[[
+	MoveState governor.
+
+	Why this and not the usual Disabler: the stock `Utility/Disabler` kills
+	`GetPropertyChangedSignal` connections so the *local* script stops noticing movement. That defends
+	against a client that inspects itself. KOBALT does not work that way -- it replicates your position
+	and re-runs Ballistics/Hitbox/DamageConfig from its own server copies, so nothing the client stops
+	watching changes what the server can see. Disabling local detections here would protect nothing.
+
+	The one movement-relevant thing the client controls is how often it talks: MovementClientService
+	rate-limits its own MoveState sends to `MovementConfig.Net.MaxRate` (20/s), and that is the channel
+	the server guard samples (`Guard.Interval = 0.5`, `Guard.Tolerance = 1.6`). Every extra send is
+	another sample the guard can score. So this module spends a strict budget instead of a rate, and
+	holds off entirely while the server has you in a state where a contradictory claim stands out.
+
+	Nothing here can hide position, velocity, ground state, or server-set attributes. Those are
+	replicated or server-authored; see RE/kobalt/FLOODING.md and the client dump.
+]]
+
+-- Share one hook so RiskWatch and anything else reads the same counters instead of double-hooking.
+local STORE_KEY = '__kobaltMoveState'
+shared[STORE_KEY] = shared[STORE_KEY] or {sends = 0, windowStart = os.clock(), ours = 0, budget = 0}
+
+local Governor, Budget, HoldUnsafe, ShowCounters, DropUnsafe, DropRepeat
+local installed = false
+local status = ''
+
+local function stats()
+	return shared[STORE_KEY]
+end
+
+local function maxRate()
+	return (MovementConfig and MovementConfig.Net and MovementConfig.Net.MaxRate) or 20
+end
+
+local function tolerance()
+	return (MovementConfig and MovementConfig.Guard and MovementConfig.Guard.Tolerance) or 1.6
+end
+
+-- The guard's own budget, minus headroom. Sitting exactly at the ceiling is unsafe because one frame
+-- of jitter in the server's sample could tip it over.
+local function ceiling()
+	return maxRate() * tolerance() * (Budget and Budget.Value or 0.75)
+end
+
+local function currentRate()
+	local s = stats()
+	local elapsed = os.clock() - s.windowStart
+	if elapsed <= 0 then return maxRate() end
+	return s.sends / elapsed
+end
+
+-- States where the server already knows something specific about you. Claiming a different stance or
+-- lean during these contradicts a fact the server authored, so stay quiet rather than add noise.
+local UNSAFE = {'Deploy', 'InVehicle', 'Knocked', 'Eliminated', 'UsingItem'}
+local function unsafeState()
+	local char = lplr.Character
+	if not char then return nil end
+	for _, attr in ipairs(UNSAFE) do
+		local value = char:GetAttribute(attr)
+		if value ~= nil and value ~= false then
+			return attr
+		end
+	end
+	return nil
+end
+
+-- Called by Trolls (and anything else) before it fires. Returns true if the send is allowed.
+local function allow()
+	if not Governor.Enabled then return false end
+	if HoldUnsafe.Enabled and unsafeState() then return false end
+
+	-- Pre-check only. The hook does the real counting, so do NOT increment here or every Trolls send
+	-- gets counted twice and the budget runs out at half rate.
+	local s = stats()
+	local now = os.clock()
+	if now - s.windowStart >= 1 then
+		s.sends, s.windowStart = 0, now
+	end
+	if s.sends >= ceiling() then
+		return false
+	end
+	s.ours += 1
+	return true
+end
+
+local function installHook()
+	if installed then return end
+	-- relocated.Utilities.Net is a ModuleScript; require() it to get the module value and call .event()
+	local ok, remote = pcall(function()
+		return require(relocated.Utilities.Net).event('MoveState')
+	end)
+	if not ok or not remote then return end
+	installed = true
+	-- One hook on MoveState, not two. A second hook elsewhere would let either swallow the other's
+	-- send and make every counter below read wrong -- which is exactly what happened with RiskWatch.
+	local original = remote.FireServer
+	local lastKey
+	hookfunction(original, function(self, payload, ...)
+		local s = stats()
+		local now = os.clock()
+		if now - s.windowStart >= 1 then
+			s.sends, s.windowStart = 0, now
+		end
+
+		s.seen = (s.seen or 0) + 1
+
+		-- HOLD: while the server has us in a state it authored itself, a stance/lean claim is a
+		-- contradiction it can check. Dropping the send costs nothing correct -- MovementClientService
+		-- re-sends the moment anything actually changes, and it never depends on a prior send landing.
+		if DropUnsafe and DropUnsafe.Enabled and unsafeState() then
+			s.dropped = (s.dropped or 0) + 1
+			return
+		end
+
+		-- DEDUPE: suppress a payload identical to the last one we forwarded. This is the honest half of
+		-- a disabler -- we are not hiding anything, just refusing to repeat ourselves. The server saw
+		-- this exact claim already.
+		if DropRepeat and DropRepeat.Enabled and type(payload) == 'table' then
+			local key = ('%s|%s|%s|%s|%s'):format(
+				tostring(payload.stance), tostring(payload.lean), tostring(payload.sprint),
+				tostring(payload.stamina), tostring(payload.fpp))
+			if key == lastKey then
+				s.deduped = (s.deduped or 0) + 1
+				return
+			end
+			lastKey = key
+		end
+
+		if s.sends >= ceiling() then
+			s.blocked = (s.blocked or 0) + 1
+			return
+		end
+		s.sends += 1
+		return original(self, payload, ...)
+	end)
+end
+
+Governor = vape.Categories.Utility:CreateModule({
+	Name = 'MoveState Governor',
+	Function = function(callback)
+		if not callback then
+			status = ''
+			return
+		end
+		if not loaded then
+			status = 'NOCFG'
+			return
+		end
+		installHook()
+		repeat
+			local s = stats()
+			if ShowCounters.Enabled then
+				local dropped = (s.dropped or 0) + (s.deduped or 0) + (s.blocked or 0)
+				status = ('%d/%d -%d'):format(s.sends, math.floor(ceiling() + 0.5), dropped)
+			else
+				status = ('%d/s'):format(math.floor(maxRate() + 0.5))
+			end
+			task.wait(0.5)
+		until not Governor.Enabled
+		status = ''
+	end,
+	ExtraText = function()
+		return status ~= '' and status or nil
+	end,
+	Tooltip = 'Caps how often MoveState is sent, under the server movement guard budget. Does not hide position.'
+})
+Budget = Governor:CreateSlider({
+	Name = 'Budget',
+	Min = 0.25,
+	Max = 1,
+	Decimal = 100,
+	Default = 0.75,
+	Suffix = 'x',
+	Tooltip = 'Fraction of MaxRate x Tolerance to spend'
+})
+HoldUnsafe = Governor:CreateToggle({Name = 'Hold In Server States', Default = true})
+DropUnsafe = Governor:CreateToggle({Name = 'Disable In Server States', Default = false, Tooltip = 'Drops MoveState entirely while Deploy/Knocked/InVehicle/UsingItem'})
+DropRepeat = Governor:CreateToggle({Name = 'Drop Repeated Sends', Default = false, Tooltip = 'Suppresses a payload identical to the last one forwarded'})
+ShowCounters = Governor:CreateToggle({Name = 'Show Counters', Default = false})
+
+-- Export for other modules (Trolls) to gate their sends.
+shared.__kobaltAllowMoveState = allow
+shared.__kobaltMoveStateCeiling = ceiling
+shared.__kobaltMoveStateMaxRate = maxRate
+end
+
+-- ===== Utility/RiskWatch.lua =====
+do
+local relocated = cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES.Systems
+local Bands, MovementConfig, MovementService
+-- AntiCheatBands may be server-only; a failed require here must not block the movement modules.
+pcall(function()
+	Bands = require(game:GetService('ReplicatedStorage').RELOCATED_MODULES.Systems.Core.AntiCheatSystem.SystemPackage.AntiCheatBands)
+end)
+local loaded = pcall(function()
+	MovementConfig = require(relocated.Gameplay.MovementSystem.SystemPackage.MovementConfig)
+	MovementService = require(relocated.Gameplay.MovementSystem.SystemPackage.MovementClientService)
+end)
+
+--[[
+	Local risk read.
+
+	This is NOT the game's anti-cheat. Everything that decides a ban is server-side: check
+	definitions only arrive as rendered staff rows (AdminQuery op "acState"), strikes and `banAt` are
+	server counters, and MovementClientService has no correction handling at all (grep:
+	correct|snap|revert|rollback|desync -> only Turn.SnapOnFire, unrelated camera yaw). The client
+	never learns it was corrected, so no score can be reproduced locally.
+
+	What this does:
+	  * CONFIG DRIFT - the important one. Compares the live MovementConfig against the stock values
+	    recorded in the decompile and shouts if they differ. Leftover modification in the module cache
+	    is exactly what compounded into a speed ban; this catches it before the server does.
+	  * Speed as a multiple of the stock ceiling, where 0% = at the stock max and 100% = double.
+	    Deliberately NOT a ratio to the live config, because the live config may itself be tampered.
+
+	ponytail: hand-rolled heuristic. The band cut-offs mirror the shipped shape (AntiCheatBands
+	Low/Watch/Review) but the percentage fed in is ours, not the server's score -- the two are not
+	comparable. Ceiling: says "you are outside the visible envelope", never "you are safe". No upgrade
+	path from the client; the data is not replicated.
+]]
+
+-- Ground truth from MovementConfig as decompiled, before any of our edits.
+local STOCK = {
+	Sprint = 6.68,
+	Run = 4,
+	CrouchRun = 3.4,
+	UsingItem = 1.7,
+	MaxSprint = 7.21,
+	JumpCost = 5,
+	SprintDrain = 2.272727272727273,
+}
+
+-- Band thresholds, read from AntiCheat.lua's bands(): Review defaults to 60, Watch to 30. These are
+-- overridable per server via `conf.review` / `conf.watch`, which is why Risk Watch still labels its
+-- output an estimate -- the live cut-offs may differ from these defaults.
+local BAND = {Watch = 30, Review = 60}
+local LAG_BAND = {Low = 25, Medium = 60}
+local DRIFT_EPSILON = 0.015 -- ignore sub-1.5% noise from float round-tripping
+
+local Dashboard, SpeedCheck, TeleportCheck, RateCheck, DriftCheck, ShowDetail
+local lastPosition, lastMoveSend, moveSends = nil, 0, 0
+local lastPrint = 0
+local status = ''
+
+local function pctBand(pct)
+	if Bands then return Bands.band(pct, BAND) end
+	return pct >= BAND.Review and 'Review' or (pct >= BAND.Watch and 'Watch' or 'Low')
+end
+
+local function lagBand(pct)
+	if pct >= LAG_BAND.Medium then return 'High' end
+	if pct >= LAG_BAND.Low then return 'Medium' end
+	return 'Low'
+end
+
+-- 0% == at the stock ceiling, 100% == twice the stock ceiling. Stock movement therefore reads Low,
+-- which a plain ratio to MaxSprint does not (stock sprint is ~93% of MaxSprint).
+local function overStockPct(speed)
+	return math.clamp(((speed / STOCK.MaxSprint) - 1) * 100, 0, 999)
+end
+
+local function differs(a, b)
+	return type(a) == 'number' and type(b) == 'number' and math.abs(a - b) > math.max(DRIFT_EPSILON * b, 1e-6)
+end
+
+-- Every place our own modules have historically written to the live config.
+local function findDrift()
+	local found = {}
+	local speeds = MovementConfig.Speeds
+	if speeds then
+		local stand = speeds.Stand or {}
+		if differs(stand.Sprint, STOCK.Sprint) then
+			found[#found + 1] = ('Stand.Sprint %.2f (stock %.2f)'):format(stand.Sprint, STOCK.Sprint)
+		end
+		if differs(stand.Run, STOCK.Run) then
+			found[#found + 1] = ('Stand.Run %.2f (stock %.2f)'):format(stand.Run, STOCK.Run)
+		end
+		if differs(speeds.UsingItem, STOCK.UsingItem) then
+			found[#found + 1] = ('UsingItem %.2f (stock %.2f)'):format(speeds.UsingItem, STOCK.UsingItem)
+		end
+		local crouch = speeds.Crouch or {}
+		if differs(crouch.Run, STOCK.CrouchRun) then
+			found[#found + 1] = ('Crouch.Run %.2f (stock %.2f)'):format(crouch.Run, STOCK.CrouchRun)
+		end
+	end
+	if differs(MovementConfig.JumpCooldown, 0.35) then
+		found[#found + 1] = ('JumpCooldown %.2f (stock 0.35)'):format(MovementConfig.JumpCooldown)
+	end
+	local stamina = MovementConfig.Stamina
+	if stamina then
+		if differs(stamina.JumpCost, STOCK.JumpCost) then
+			found[#found + 1] = ('Stamina.JumpCost %.1f (stock %.1f)'):format(stamina.JumpCost, STOCK.JumpCost)
+		end
+		if differs(stamina.SprintDrain, STOCK.SprintDrain) then
+			found[#found + 1] = ('Stamina.SprintDrain %.2f (stock %.2f)'):format(stamina.SprintDrain, STOCK.SprintDrain)
+		end
+	end
+	if MovementConfig.Lean and MovementConfig.Lean.RequireWeapon ~= true then
+		found[#found + 1] = 'Lean.RequireWeapon = false (stock true)'
+	end
+	return found
+end
+
+local function readPing()
+	local ok, value = pcall(function()
+		local statsService = game:GetService('Stats')
+		local serverStats = statsService and statsService.Network and statsService.Network.ServerStatsItem
+		local item = serverStats and serverStats['Data Ping']
+		return item and item:GetValue() or 0
+	end)
+	return ok and value or 0
+end
+
+local function update()
+	if not (loaded and Dashboard.Enabled) then return end
+	local char = lplr.Character
+	local root = char and char:FindFirstChild('HumanoidRootPart')
+	if not root then return end
+
+	local velocity = root.AssemblyLinearVelocity
+	local speed = Vector3.new(velocity.X, 0, velocity.Z).Magnitude
+	local overP = overStockPct(speed)
+	local worst = math.max(overP, 0)
+	local lines = {}
+
+	if DriftCheck.Enabled then
+		local drift = findDrift()
+		if #drift > 0 then
+			worst = math.max(worst, 100)
+			lines[#lines + 1] = ('CONFIG DRIFT (%d): live movement config is not stock'):format(#drift)
+			for _, d in ipairs(drift) do lines[#lines + 1] = '  * ' .. d end
+			lines[#lines + 1] = '  -> leftover modification; reload to clear'
+		end
+	end
+
+	local usingItem = char:GetAttribute('UsingItem')
+	if usingItem ~= nil then
+		local cap = (MovementConfig.Speeds and MovementConfig.Speeds.UsingItem) or STOCK.UsingItem
+		lines[#lines + 1] = ('using %-10s speed pinned to %.2f'):format(tostring(usingItem), cap)
+	end
+
+	if SpeedCheck.Enabled then
+		lines[#lines + 1] = ('speed %5.1f  %+.0f%% over stock ceiling  [%s]'):format(
+			speed, overP, pctBand(overP))
+	end
+
+	if RateCheck.Enabled then
+		local now = os.clock()
+		if now - lastMoveSend >= 1 and lastMoveSend > 0 then
+			local rate = moveSends / (now - lastMoveSend)
+			local maxRate = (MovementConfig.Net and MovementConfig.Net.MaxRate) or 20
+			local tol = (MovementConfig.Guard and MovementConfig.Guard.Tolerance) or 1.6
+			local rateP = math.clamp((rate / (maxRate * tol)) * 100, 0, 999)
+			worst = math.max(worst, rateP)
+			lines[#lines + 1] = ('movestate %4.1f/s  %3.0f%% of guarded  [%s]'):format(
+				rate, rateP, pctBand(rateP))
+			moveSends = 0
+			lastMoveSend = now
+		end
+	end
+
+	if TeleportCheck.Enabled and lastPosition then
+		local delta = (root.Position - lastPosition).Magnitude
+		if delta > 40 then
+			lines[#lines + 1] = ('teleport %5.1f studs/sample'):format(delta)
+			worst = math.max(worst, 100)
+		end
+	end
+	lastPosition = root.Position
+
+	local ping = readPing()
+	if ping > 0 then
+		lines[#lines + 1] = ('ping %4d ms  lag risk %s'):format(ping, lagBand(math.clamp(ping / 3, 0, 100)))
+	end
+
+	local key = pctBand(worst)
+	status = ('%s %d%%'):format(key, math.floor(worst + 0.5))
+
+	if ShowDetail.Enabled then
+		local now = os.clock()
+		if now - lastPrint >= 1 then
+			for _, line in ipairs(lines) do print('[RISK] ' .. line) end
+			print(('[RISK] overall %s  (Low<%d Watch %d-%d Review %d+)  local estimate, server strikes hidden')
+				:format(key, BAND.Watch, BAND.Watch, BAND.Review - 1, BAND.Review))
+			lastPrint = now
+		end
+	end
+end
+
+Dashboard = vape.Categories.Utility:CreateModule({
+	Name = 'Risk Watch',
+	Function = function(callback)
+		if not callback then
+			status = ''
+			return
+		end
+		if not loaded then
+			status = 'NOCFG'
+			return
+		end
+		lastMoveSend = os.clock()
+		moveSends = 0
+		-- Read the governor's shared counters rather than hooking the remote a second time. Two hooks
+		-- on one FireServer means either one can swallow the other's send and the rate reads wrong.
+		repeat
+			local store = shared.__kobaltMoveState
+			if store then moveSends = store.sends end
+			update()
+			task.wait(0.25)
+		until not Dashboard.Enabled
+		status = ''
+	end,
+	ExtraText = function()
+		return status ~= '' and status or nil
+	end,
+	Tooltip = 'Local read on the movement envelope + leftover config drift. Cannot see server strikes - not a safety check.'
+})
+SpeedCheck = Dashboard:CreateToggle({Name = 'Speed', Default = true, Function = function() end})
+RateCheck = Dashboard:CreateToggle({Name = 'Send Rate', Default = true, Function = function() end})
+TeleportCheck = Dashboard:CreateToggle({Name = 'Teleport', Default = true, Function = function() end})
+DriftCheck = Dashboard:CreateToggle({Name = 'Config Drift', Default = true, Function = function() end, Tooltip = 'Alarms when the live movement config differs from stock'})
+ShowDetail = Dashboard:CreateToggle({Name = 'Console Output', Default = false, Function = function() end})
+end
+
+-- ===== Utility/LootFilter.lua =====
+do
+local lootService, lootConfig, itemConfig
+local loaded = pcall(function()
+	local pkg = cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES.Systems.Gameplay
+	lootService = require(pkg.LootSystem.SystemPackage.LootClientService)
+	lootConfig = require(pkg.LootSystem.SystemPackage.LootConfig)
+	itemConfig = require(pkg.InventorySystem.SystemPackage.ItemConfig)
+end)
+
+--[[
+	Loot Filter.
+
+	Zero new traffic. This changes nothing the server sees: it only decides which nearby items the
+	game's OWN pickup path is allowed to act on. The pickup itself still goes through
+	LootClientService.pickUp(uid), exactly as pressing the interact key would.
+
+	Why this is safe where the other modules were not: there is no claim to forge. The server already
+	replicates each loot item's position and uid; picking one up is a legitimate action it validates by
+	range. Nothing here is asserted to the server, so there is nothing an anti-cheat can score.
+
+	Rarity source: LootConfig.Attachments weights, where HIGHER weight == MORE common.
+	Correction worth recording -- LootConfig.AttachmentTierMult looks like a rarity table and rises
+	with tier (0.5, 1.3, 1.8), but it is referenced NOWHERE else in the client dump. It is dead data in
+	this build, so it is deliberately not used here. Using it would have produced nonsense ordering.
+	Also note Scope8x and Scope15x carry weight 0 and never spawn, and AngledGrip is 0.
+]]
+
+local ATTACH_WEIGHT = (lootConfig and lootConfig.Attachments) or {}
+
+-- Higher weight -> more common. Anything at or below this is worth stopping for.
+local COMMON_THRESHOLD = 4
+
+local function weightOf(itemId)
+	local weight = ATTACH_WEIGHT[itemId]
+	if type(weight) ~= 'number' or weight <= 0 then return nil end
+	return weight
+end
+
+local function isRare(itemId)
+	local weight = weightOf(itemId)
+	return weight ~= nil and weight <= COMMON_THRESHOLD
+end
+
+local LootFilter, OnlyRare, SkipJunk, AutoTake, ShowNearby
+local stats = {seen = 0, taken = 0, skipped = 0}
+local status = ''
+
+local function categoryOf(itemId)
+	if not itemConfig or type(itemConfig.categoryOf) ~= 'function' then return nil end
+	local ok, cat = pcall(itemConfig.categoryOf, itemId)
+	return ok and cat or nil
+end
+
+local function shouldTake(entry)
+	local itemId = entry.itemId or entry.id
+	if not itemId then return false end
+	local cat = categoryOf(itemId)
+
+	if OnlyRare.Enabled then
+		-- Rare attachments only; everything else is skipped.
+		if cat ~= 'Attachment' then return false end
+		if not isRare(itemId) then return false end
+	elseif SkipJunk.Enabled and cat == 'Attachment' and not isRare(itemId) then
+		return false
+	end
+
+	return true
+end
+
+local function updateLoot()
+	if not (loaded and LootFilter.Enabled and AutoTake.Enabled) then return end
+	local nearby = lootService.getNearby()
+	if type(nearby) ~= 'table' then return end
+
+	for _, entry in ipairs(nearby) do
+		stats.seen += 1
+		if shouldTake(entry) then
+			-- Use the game's own pickup entry point; it validates range and item state itself.
+			local ok, result = pcall(lootService.pickUp, entry.uid)
+			if ok and result then
+				stats.taken += 1
+			end
+		else
+			stats.skipped += 1
+		end
+	end
+end
+
+LootFilter = vape.Categories.Utility:CreateModule({
+	Name = 'Loot Filter',
+	Function = function(callback)
+		if not callback then
+			status = ''
+			return
+		end
+		if not loaded then
+			status = 'NOLOOT'
+			return
+		end
+		repeat
+			updateLoot()
+			if ShowNearby.Enabled then
+				status = ('%d/%d'):format(stats.taken, stats.seen)
+			end
+			task.wait(0.35)
+		until not LootFilter.Enabled
+		status = ''
+	end,
+	ExtraText = function()
+		return status ~= '' and status or nil
+	end,
+	Tooltip = 'Filters which nearby loot to pick up. Sends nothing but legitimate pickup requests.'
+})
+OnlyRare = LootFilter:CreateToggle({Name = 'Rare Attachments Only', Default = false})
+SkipJunk = LootFilter:CreateToggle({Name = 'Skip Common Attachments', Default = true})
+AutoTake = LootFilter:CreateToggle({Name = 'Auto Pick Up', Default = false, Tooltip = 'Uses the game\'s own interact path'})
+ShowNearby = LootFilter:CreateToggle({Name = 'Show Count', Default = true})
+
+-- Exposed so the console can sanity-check the rarity table against the real config.
+shared.__kobaltLootRarity = function(itemId)
+	return {id = itemId, weight = weightOf(itemId), rare = isRare(itemId), category = categoryOf(itemId)}
+end
+end
+
+-- ===== Utility/Trolls.lua =====
+do
+local trollRelocated = cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES
+local trollMovement, trollCamera, moveRemote
+pcall(function()
+	trollMovement = require(trollRelocated.Systems.Gameplay.MovementSystem.SystemPackage.MovementClientService)
+	moveRemote = require(trollRelocated.Utilities.Net).event('MoveState')
+end)
+pcall(function()
+	trollCamera = require(trollRelocated.Systems.Presentation.CameraSystem.SystemPackage.CameraClientService)
+end)
+
+local Trolls, StanceSpam, LeanWiggle, TrollRate
+
+local function sendLean(lean)
+	if not (moveRemote and trollMovement) then return end
+	local state = trollMovement.getState()
+	if type(state) ~= 'table' then return end
+	-- MoveState is the channel the server movement guard samples (Guard.Interval 0.5, Tolerance 1.6).
+	-- Let the governor spend the shared budget so trolls and the game's own stance updates together
+	-- stay under it, instead of each pacing itself and the sum going over.
+	local allow = shared.__kobaltAllowMoveState
+	if allow and not allow() then return end
+	moveRemote:FireServer({
+		stance = state.stance,
+		lean = lean,
+		sprint = state.sprinting,
+		stamina = math.floor((state.stamina or 100) + 0.5),
+		fpp = trollCamera ~= nil and trollCamera.isFPP() == true
+	})
+end
+
+local function resetTrolls()
+	if trollMovement then
+		pcall(trollMovement.setStance, 'Stand')
+	end
+	sendLean(0)
+end
+
+Trolls = vape.Categories.Utility:CreateModule({
+	Name = 'KOBALT Trolls',
+	Function = function(callback)
+		if not callback then
+			resetTrolls()
+			return
+		end
+		local flip = false
+		repeat
+			flip = not flip
+			if StanceSpam.Enabled and trollMovement then
+				pcall(trollMovement.setStance, flip and 'Crouch' or 'Stand')
+			end
+			if LeanWiggle.Enabled then
+				sendLean(flip and 1 or -1)
+			end
+			task.wait(1 / TrollRate.Value)
+		until not Trolls.Enabled
+		resetTrolls()
+	end,
+	Tooltip = 'Movement trolls other players can see, capped below the game\'s own network rate'
+})
+StanceSpam = Trolls:CreateToggle({Name = 'Stance Spam'})
+LeanWiggle = Trolls:CreateToggle({Name = 'Lean Wiggle'})
+TrollRate = Trolls:CreateSlider({
+	Name = 'Rate',
+	Min = 1,
+	Max = 10,
+	Default = 4,
+	Suffix = '/s'
+})
+end
+
+-- ===== Render/ViewmodelChanger.lua =====
+do
+-- Viewmodel changer: separate material, color, and transparency settings for the weapon
+-- and arms. Applies on demand and watches CharacterAdded for respawn.
+--
+-- Weapon parts: char["Right Arm"]["RootPart"] Motor6D .Part1 and descendants
+-- Arm parts:    char["Right Arm"] + char["Left Arm"] BasePart descendants
+
+local function getWeaponModel(char)
+	if not char then return nil end
+	local arm = char:FindFirstChild('Right Arm')
+	local root = arm and arm:FindFirstChild('RootPart')
+	-- In KOBALT's rig 'RootPart' inside 'Right Arm' IS the Motor6D (confirmed in decompile:
+	-- `return v29 and v29:IsA("Motor6D") and v29.Part1`). Do not search for a child Motor6D.
+	return root and root:IsA('Motor6D') and root.Part1
+end
+
+-- First-person viewmodel: KOBALT parents it inside CurrentCamera.
+local function getViewmodelParts()
+	local cam = workspace.CurrentCamera
+	if not cam then return {} end
+	local parts = {}
+	for _, desc in cam:GetDescendants() do
+		if desc:IsA('BasePart') then
+			parts[#parts + 1] = desc
+		end
+	end
+	return parts
+end
+
+local function collectParts(model)
+	if not model then return {} end
+	local parts = {}
+	if model:IsA('BasePart') then parts[#parts+1] = model end
+	for _, desc in model:GetDescendants() do
+		if desc:IsA('BasePart') then parts[#parts+1] = desc end
+	end
+	return parts
+end
+
+local function getArmParts(char)
+	if not char then return {} end
+	local parts = {}
+	for _, name in {'Right Arm', 'Left Arm'} do
+		local arm = char:FindFirstChild(name)
+		if arm then
+			-- The arm itself is a BasePart in R6; descendants only gives accessories/attachments.
+			if arm:IsA('BasePart') then parts[#parts+1] = arm end
+			for _, desc in arm:GetDescendants() do
+				if desc:IsA('BasePart') then parts[#parts+1] = desc end
+			end
+		end
+	end
+	return parts
+end
+
+local originals = {} -- [part] = {Material, Color, Transparency}
+
+local function saveOriginals(parts)
+	for _, part in parts do
+		if not originals[part] then
+			originals[part] = {
+				Material = part.Material,
+				Color = part.Color,
+				Transparency = part.Transparency
+			}
+		end
+	end
+end
+
+local function restoreParts(parts)
+	for _, part in parts do
+		local o = originals[part]
+		if o and part.Parent then
+			part.Material = o.Material
+			part.Color = o.Color
+			part.Transparency = o.Transparency
+		end
+	end
+end
+
+local MATERIALS = {
+	Default     = nil,  -- restored on apply
+	ForceField  = Enum.Material.ForceField,
+	Neon        = Enum.Material.Neon,
+	Glass       = Enum.Material.Glass,
+	SmoothPlastic = Enum.Material.SmoothPlastic,
+}
+
+-- Returns active material enum for a toggle group, or nil for Default.
+local function activeMaterial(group)
+	for name, mat in MATERIALS do
+		if name ~= 'Default' and group[name] and group[name].Enabled then
+			return mat
+		end
+	end
+	return nil  -- Default
+end
+
+local ViewmodelChanger
+local WepEnabled, WepFF, WepNeon, WepGlass, WepSmooth, WepColor, WepTransparency
+local ArmEnabled, ArmFF, ArmNeon, ArmGlass, ArmSmooth, ArmColor, ArmTransparency
+local VmEnabled, VmFF, VmNeon, VmGlass, VmSmooth, VmColor, VmTransparency
+
+local function applyGroup(parts, enabled, colorSlider, transSlider, materialGroup)
+	if not enabled.Enabled then
+		restoreParts(parts)
+		return
+	end
+	saveOriginals(parts)
+	local mat = activeMaterial(materialGroup)
+	local color = colorSlider and Color3.fromHSV(colorSlider.Hue, colorSlider.Sat, colorSlider.Value)
+	local trans = transSlider and transSlider.Value or 0
+	for _, part in parts do
+		if part.Parent then
+			if mat then part.Material = mat end
+			if color then part.Color = color end
+			part.Transparency = trans
+		end
+	end
+end
+
+local function apply()
+	if not (ViewmodelChanger and ViewmodelChanger.Enabled) then return end
+	local char = lplr.Character
+	local wepModel = getWeaponModel(char)
+	local wepParts = collectParts(wepModel)
+	local armParts = getArmParts(char)
+	local vmParts  = getViewmodelParts()
+
+	applyGroup(wepParts, WepEnabled,
+		WepColor, WepTransparency,
+		{ForceField = WepFF, Neon = WepNeon, Glass = WepGlass, SmoothPlastic = WepSmooth})
+	applyGroup(armParts, ArmEnabled,
+		ArmColor, ArmTransparency,
+		{ForceField = ArmFF, Neon = ArmNeon, Glass = ArmGlass, SmoothPlastic = ArmSmooth})
+	applyGroup(vmParts, VmEnabled,
+		VmColor, VmTransparency,
+		{ForceField = VmFF, Neon = VmNeon, Glass = VmGlass, SmoothPlastic = VmSmooth})
+end
+
+local function onCharacter()
+	-- Wait one frame for the weapon to attach after respawn
+	task.wait(0.5)
+	originals = {}
+	apply()
+end
+
+ViewmodelChanger = vape.Categories.Render:CreateModule({
+	Name = 'Viewmodel Changer',
+	Function = function(callback)
+		if not callback then
+			local char = lplr.Character
+			if char then
+				restoreParts(getArmParts(char))
+				local wep = getWeaponModel(char)
+				if wep then restoreParts(collectParts(wep)) end
+			end
+			restoreParts(getViewmodelParts())
+			return
+		end
+		apply()
+		repeat
+			task.wait(0.5)
+			apply()
+		until not ViewmodelChanger.Enabled
+	end,
+	ExtraText = function() return 'KOBALT' end,
+	Tooltip = 'Change weapon and arm material, color, and transparency separately'
+})
+
+-- ── Weapon group ────────────────────────────────────────────────────────────
+WepEnabled = ViewmodelChanger:CreateToggle({Name = 'Weapon', Function = apply})
+WepFF     = ViewmodelChanger:CreateToggle({Name = 'ForceField', Function = apply, Darker = true})
+WepNeon   = ViewmodelChanger:CreateToggle({Name = 'Neon', Function = apply, Darker = true})
+WepGlass  = ViewmodelChanger:CreateToggle({Name = 'Glass', Function = apply, Darker = true})
+WepSmooth = ViewmodelChanger:CreateToggle({Name = 'SmoothPlastic', Function = apply, Darker = true})
+WepColor  = ViewmodelChanger:CreateColorSlider({
+	Name = 'Weapon Color',
+	Function = function() apply() end,
+	Darker = true
+})
+WepTransparency = ViewmodelChanger:CreateSlider({
+	Name = 'Weapon Transparency',
+	Min = 0, Max = 1, Decimal = 10, Default = 0,
+	Function = apply, Darker = true
+})
+
+-- ── Arms group ───────────────────────────────────────────────────────────────
+ArmEnabled = ViewmodelChanger:CreateToggle({Name = 'Arms', Function = apply})
+ArmFF     = ViewmodelChanger:CreateToggle({Name = 'Arms ForceField', Function = apply, Darker = true})
+ArmNeon   = ViewmodelChanger:CreateToggle({Name = 'Arms Neon', Function = apply, Darker = true})
+ArmGlass  = ViewmodelChanger:CreateToggle({Name = 'Arms Glass', Function = apply, Darker = true})
+ArmSmooth = ViewmodelChanger:CreateToggle({Name = 'Arms SmoothPlastic', Function = apply, Darker = true})
+ArmColor  = ViewmodelChanger:CreateColorSlider({
+	Name = 'Arms Color',
+	Function = function() apply() end,
+	Darker = true
+})
+ArmTransparency = ViewmodelChanger:CreateSlider({
+	Name = 'Arms Transparency',
+	Min = 0, Max = 1, Decimal = 10, Default = 0,
+	Function = apply, Darker = true
+})
+
+-- ── Viewmodel group (first-person weapon + arms in CurrentCamera) ─────────────
+VmEnabled = ViewmodelChanger:CreateToggle({Name = 'Viewmodel', Function = apply, Tooltip = 'First-person weapon and arm parts inside the camera'})
+VmFF     = ViewmodelChanger:CreateToggle({Name = 'VM ForceField', Function = apply, Darker = true})
+VmNeon   = ViewmodelChanger:CreateToggle({Name = 'VM Neon', Function = apply, Darker = true})
+VmGlass  = ViewmodelChanger:CreateToggle({Name = 'VM Glass', Function = apply, Darker = true})
+VmSmooth = ViewmodelChanger:CreateToggle({Name = 'VM SmoothPlastic', Function = apply, Darker = true})
+VmColor  = ViewmodelChanger:CreateColorSlider({
+	Name = 'VM Color',
+	Function = function() apply() end,
+	Darker = true
+})
+VmTransparency = ViewmodelChanger:CreateSlider({
+	Name = 'VM Transparency',
+	Min = 0, Max = 1, Decimal = 10, Default = 0,
+	Function = apply, Darker = true
+})
+
+-- Re-apply on respawn (new weapon model and character parts are fresh instances)
+vape:Clean(lplr.CharacterAdded:Connect(onCharacter))
+end
+
+-- ===== Render/SpreadIndicator.lua =====
+do
+-- Live spread circle: converts the weapon's current Hip/ADS spread angle to screen-space pixels
+-- and draws a circle at the crosshair. Formula:
+--   radius_px = tan(spreadRad) / tan(halfFovRad) * (viewportY / 2)
+
+local relocated = cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES.Systems
+local WeaponService
+pcall(function()
+	WeaponService = require(relocated.Gameplay.WeaponSystem.SystemPackage.WeaponClientService)
+end)
+
+local circle
+
+local function getSpreadDeg()
+	if not WeaponService then return nil end
+	local ok, stats = pcall(WeaponService.getStats)
+	if not ok or type(stats) ~= 'table' or type(stats.spread) ~= 'table' then return nil end
+	local cam = workspace.CurrentCamera
+	-- ADS when the camera is zoomed in (FieldOfView below default ~70)
+	local isADS = cam and cam.FieldOfView < 60
+	return isADS and stats.spread.ADS or stats.spread.Hip
+end
+
+local function spreadToRadius(deg)
+	if not deg or deg <= 0 then return 0 end
+	local cam = workspace.CurrentCamera
+	if not cam then return 0 end
+	local vp = cam.ViewportSize
+	local halfFovRad = math.rad(cam.FieldOfView / 2)
+	local spreadRad = math.rad(deg / 2)
+	return math.tan(spreadRad) / math.tan(halfFovRad) * (vp.Y / 2)
+end
+
+local SpreadIndicator, IndicatorColor, IndicatorThickness, ShowWhenADS
+
+SpreadIndicator = vape.Categories.Render:CreateModule({
+	Name = 'Spread Indicator',
+	Function = function(callback)
+		if not callback then
+			if circle then
+				pcall(function() circle.Visible = false end)
+			end
+			return
+		end
+		if not circle then
+			circle = Drawing.new('Circle')
+			circle.Filled = false
+			circle.NumSides = 64
+		end
+		repeat
+			local deg = getSpreadDeg()
+			local cam = workspace.CurrentCamera
+			local isADS = cam and cam.FieldOfView < 60
+			local visible = SpreadIndicator.Enabled and (not isADS or ShowWhenADS.Enabled) and deg and deg > 0
+			circle.Visible = visible or false
+			if visible then
+				local vp = cam.ViewportSize
+				circle.Position = Vector2.new(vp.X / 2, vp.Y / 2)
+				circle.Radius = spreadToRadius(deg)
+				local h, s, v = IndicatorColor.Hue, IndicatorColor.Sat, IndicatorColor.Value
+				circle.Color = Color3.fromHSV(h or 0, s or 0, v or 1)
+				circle.Thickness = IndicatorThickness.Value
+				circle.Transparency = 1
+			end
+			task.wait(0.05)
+		until not SpreadIndicator.Enabled
+		circle.Visible = false
+	end,
+	ExtraText = function() return 'KOBALT' end,
+	Tooltip = 'Draws a circle showing the current weapon spread cone'
+})
+IndicatorColor = SpreadIndicator:CreateColorSlider({Name = 'Color', Function = function() end})
+IndicatorThickness = SpreadIndicator:CreateSlider({
+	Name = 'Thickness',
+	Min = 1,
+	Max = 4,
+	Default = 1,
+	Decimal = 10,
+	Suffix = 'px'
+})
+ShowWhenADS = SpreadIndicator:CreateToggle({
+	Name = 'Show When ADS',
+	Default = false,
+	Tooltip = 'Show the circle while aiming down sights'
+})
+end
+]==========]
+	gameScript = kobaltBuild
+	if writefile then pcall(writefile, 'newvape/games/116409709288055.lua', kobaltBuild) end
+end
+
+if gameScript then
+	loadstring(patchCompiledChunk(gameScript), tostring(game.PlaceId))()
+end
+
+vape.Init = nil
+vape:Load()
+task.spawn(function()
+	repeat
+		vape:Save()
+		task.wait(10)
+	until not vape.Loaded
+end)
+
+vape:Clean(lplr.OnTeleport:Connect(function()
+	if shared.VapeIndependent then return end
+	vape:Save()
+	queue_on_teleport("shared.vapereload = true\nloadstring(((getgenv and getgenv()) or shared).vapeLoader or '')()")
+end))
+
+if not anchorStart then
+	report('NPC patch anchor not found, running without NPC detection.')
+elseif not shared.vapereload then
+	report('loaded with NPC detection patch ('..commit:sub(1, 7)..')')
+end
