@@ -366,6 +366,56 @@ local kobalt = {}
 local GEN = shared.__kobaltGen
 local function alive() return GEN == shared.__kobaltGen end
 
+-- ── RemoteEvent send chokepoint ──────────────────────────────────────────────
+-- RemoteEvent.FireServer is one shared function behind every remote, so hookfunction on it sees
+-- every send the game makes, not just the one remote it was taken from. Hooking it per module
+-- therefore stacked filters on each other and ran MoveState's accounting over unrelated traffic.
+--
+-- One hook, dispatched on the remote. A filter may edit the payload in place and returns false to
+-- drop the send. kobalt.fireServer sends without re-entering the filters, for a module that needs
+-- to originate a message of its own.
+do
+	-- The hook is installed once and outlives every reinjection, so it reads the filter table out
+	-- of shared rather than closing over this generation's kobalt -- a captured upvalue would
+	-- still point at the previous generation's table and quietly ignore every new filter.
+	local filters = shared.__kobaltRemoteFilters
+	if not filters then
+		filters = {}
+		shared.__kobaltRemoteFilters = filters
+	end
+	table.clear(filters)
+	kobalt.remoteFilters = filters
+
+	local store = shared.__kobaltRemoteHook
+	if not store then
+		local probe = Instance.new('RemoteEvent')
+		local ok, real = pcall(function()
+			local hooked
+			hooked = hookfunction(probe.FireServer, function(self, ...)
+				local active = shared.__kobaltRemoteFilters
+				local filter = active and active[self]
+				if filter then
+					local allowed, verdict = pcall(filter, self, ...)
+					if allowed and verdict == false then return end
+				end
+				return hooked(self, ...)
+			end)
+			return hooked
+		end)
+		probe:Destroy()
+		if ok and real then
+			store = {real = real}
+			shared.__kobaltRemoteHook = store
+		end
+	end
+
+	kobalt.fireServer = store and function(remote, ...)
+		return store.real(remote, ...)
+	end or function(remote, ...)
+		return remote:FireServer(...)
+	end
+end
+
 -- ── Ballistics chokepoint ────────────────────────────────────────────────────
 -- WeaponClientService.fireOne calls Ballistics.elevate then Ballistics.cone exactly once each per
 -- shot, and cone's result is both what WeaponFire sends the server and what the client's own bullet
@@ -498,7 +548,7 @@ end)
 -- ===== Combat/GunMods.lua =====
 do
 local relocated = cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES.Systems
-local Ballistics, WeaponStats, CameraService
+local Ballistics, WeaponStats, CameraService, WeaponService
 local loaded = pcall(function()
 	local weapons = relocated.Gameplay.WeaponSystem.SystemPackage
 	Ballistics = require(weapons.Ballistics)
@@ -746,9 +796,11 @@ local ballistics = kobalt.ballistics
 
 local FALLBACK_SPEED = 2222
 local SilentAim, Target, Range, MaxAngle, HitChance, Wallbang, AimPart, VisibleOnly
-local FovCircle, FovColor, Marker, MarkerColor, Debug
+local Priority, Sticky, ForceHit, OriginShift, ShiftDistance
+local FovCircle, FovColor, Marker, MarkerColor, Snapline, Debug
 
-local currentTarget, currentPoint
+local currentTarget, currentPoint, currentDist
+local lockedTarget, lockedUntil = nil, 0
 local rollUntil, rollPass = 0, false
 
 -- A Default = true toggle runs its Function during creation, before the local it is being
@@ -790,38 +842,85 @@ local function canSee(origin, part)
 	return workspace:Raycast(origin, offset, visionParams) == nil
 end
 
--- Scores by angle from the aim direction, so the enemy nearest the crosshair wins. Max Angle 360
--- means no direction is excluded; anything less is a cone around where you are already looking.
-local function pickTarget(origin, aimDir)
+local function eligible(ent)
+	if ent.Character == lplr.Character then return false end
+	if not ent.Head or not ent.RootPart then return false end
+	if ent.Alive == false then return false end
+	if ent.NPC and not Target.NPCs.Enabled then return false end
+	if ent.Player and not Target.Players.Enabled then return false end
+	return isEnemy(ent)
+end
+
+-- Collects every eligible enemy with the numbers each priority mode needs, so the scan walks the
+-- entity list once no matter which mode is selected and the vision ray is only paid for when
+-- something actually depends on it.
+local function candidates(origin, aimDir)
 	local limit = math.rad(MaxAngle.Value / 2)
 	local range = Range.Value
-	local wantVisible = VisibleOnly.Enabled
-	local best, bestAngle
+	local needVision = VisibleOnly.Enabled and not Wallbang.Enabled
+	local found = {}
 
 	for _, ent in entitylib.List do
-		if ent.Character == lplr.Character then continue end
-		if not ent.Head or not ent.RootPart then continue end
-		if ent.Alive == false then continue end
-		if ent.NPC and not Target.NPCs.Enabled then continue end
-		if ent.Player and not Target.Players.Enabled then continue end
-		if not isEnemy(ent) then continue end
-
+		if not eligible(ent) then continue end
 		local part = aimPart(ent)
 		if not part then continue end
+
 		local offset = part.Position - origin
 		local dist = offset.Magnitude
 		if dist < 0.5 or dist > range then continue end
 
 		local angle = math.acos(math.clamp(aimDir:Dot(offset / dist), -1, 1))
 		if angle > limit then continue end
-		if bestAngle and angle >= bestAngle then continue end
-		-- Wallbang makes walls irrelevant, so only pay for the vision ray when it can change
-		-- the answer, and only for the candidate that is already winning.
-		if wantVisible and not (Wallbang.Enabled or canSee(origin, part)) then continue end
+		if needVision and not canSee(origin, part) then continue end
 
-		best, bestAngle = ent, angle
+		found[#found + 1] = {
+			entity = ent,
+			part = part,
+			dist = dist,
+			angle = angle,
+			health = (ent.Humanoid and ent.Humanoid.Health) or math.huge
+		}
 	end
 
+	return found
+end
+
+local function better(a, b, mode)
+	if mode == 'Distance' then return a.dist < b.dist end
+	if mode == 'Health' then
+		if a.health ~= b.health then return a.health < b.health end
+		return a.angle < b.angle
+	end
+	return a.angle < b.angle
+end
+
+-- Keeps the chosen enemy for a moment after they stop being the best pick. Without this the
+-- target flickers between two people standing near each other, every shot goes somewhere
+-- different, and the indicator is unreadable.
+local function pickTarget(origin, aimDir)
+	local list = candidates(origin, aimDir)
+	if #list == 0 then
+		lockedTarget = nil
+		return nil
+	end
+
+	local mode = Priority.Value
+	local best = list[1]
+	local held
+	for _, option in list do
+		if option ~= best and better(option, best, mode) then best = option end
+		if option.entity == lockedTarget then held = option end
+	end
+
+	local now = os.clock()
+	if held and Sticky.Value > 0 and now < lockedUntil then
+		best = held
+	end
+
+	if best.entity ~= lockedTarget then
+		lockedTarget = best.entity
+	end
+	lockedUntil = now + Sticky.Value
 	return best
 end
 
@@ -916,6 +1015,9 @@ local function solveDirection(origin, part, ent, stats)
 	return offset.Unit, point
 end
 
+-- Set by aimSolve, read by the WeaponFire / WeaponHit hooks further down. One shot's worth.
+local pendingShot
+
 -- Called from base.lua at the shot's first ballistics call, with the camera direction the weapon
 -- is about to fire along. Returning nil leaves the shot exactly as the game built it.
 local function aimSolve(camDir)
@@ -929,24 +1031,140 @@ local function aimSolve(camDir)
 	local unit = camDir.Unit
 	local origin = shotOrigin(camera.CFrame.Position, unit)
 
-	local ent = pickTarget(origin, unit)
-	if not ent then return nil end
-	local part = aimPart(ent)
-	if not part then return nil end
+	local pick = pickTarget(origin, unit)
+	if not pick then return nil end
 
-	local dir, point = solveDirection(origin, part, ent, weaponStats())
+	local stats = weaponStats()
+	local dir, point = solveDirection(origin, pick.part, pick.entity, stats)
 	if not dir then return nil end
 
-	currentTarget, currentPoint = ent, point
-	targetinfo.Targets[ent] = os.clock() + 1
+	currentTarget, currentPoint, currentDist = pick.entity, point, pick.dist
+	targetinfo.Targets[pick.entity] = os.clock() + 1
+
+	-- Handed to the remote hooks below, which run later in the same shot.
+	pendingShot = {
+		entity = pick.entity,
+		part = pick.part,
+		point = point,
+		origin = origin,
+		dir = dir,
+		stats = stats,
+		at = os.clock()
+	}
 
 	if Debug.Enabled then
-		print(('[KOBALT] silent aim -> %s at %.0f studs'):format(
-			ent.Player and ent.Player.Name or 'npc',
-			(point - origin).Magnitude
+		print(('[KOBALT] aim -> %s %s at %.0f studs'):format(
+			pick.entity.Player and pick.entity.Player.Name or 'npc',
+			pick.part.Name,
+			pick.dist
 		))
 	end
 	return dir
+end
+
+-- ── Origin shift and force hit ───────────────────────────────────────────────
+--
+-- The server re-simulates the shot from the origin and direction WeaponFire carries, then checks
+-- the WeaponHit claim against that simulation. Two things follow.
+--
+-- Origin shift rewrites WeaponFire.origin to a point a couple of studs short of the target. The
+-- server's own walk then starts past whatever cover is in the way, so a through-wall hit survives
+-- its check. ANTICHEAT.md section 6 rates this slack "real but weak" -- the origin is believed,
+-- but the claim still has to intersect geometry the server validates, and nothing here can see
+-- whether it also sanity-checks the origin against your replicated position. Off by default.
+--
+-- Force hit sends the WeaponHit claim directly instead of waiting for the client's own bullet
+-- walk to arrive. The walk is what Wallbang was patching around, and it can still miss a target
+-- the shot was aimed at -- through a pass-through surface, a streamed-out limb, a target that
+-- moved between the solve and the step. Claiming it outright removes that whole failure path.
+--
+-- The client's own claim for the same shot is dropped, because two claims on one shotId is a
+-- contradiction the server can see and nothing legitimate would produce.
+
+local net
+pcall(function()
+	net = require(game:GetService('ReplicatedStorage').RELOCATED_MODULES.Utilities.Net)
+end)
+
+local forcedShots = {}
+local forcedOrder = {}
+
+local function rememberForced(shotId)
+	forcedShots[shotId] = true
+	forcedOrder[#forcedOrder + 1] = shotId
+	-- shotId only ever climbs; keep the window small so the table cannot grow for a whole match.
+	if #forcedOrder > 64 then
+		local oldest = table.remove(forcedOrder, 1)
+		forcedShots[oldest] = nil
+	end
+end
+
+local function flightTime(stats, distance)
+	local v0 = (stats and type(stats.v0) == 'number' and stats.v0 > 1) and stats.v0 or FALLBACK_SPEED
+	local drag = (stats and type(stats.drag) == 'number') and stats.drag or 0
+	if ballistics and ballistics.timeFor then
+		local ok, value = pcall(ballistics.timeFor, v0, drag, distance)
+		if ok and type(value) == 'number' then return value end
+	end
+	return distance / v0
+end
+
+local function installWeaponHooks()
+	if not net or not kobalt.remoteFilters then return end
+
+	local okFire, fireRemote = pcall(net.event, 'WeaponFire')
+	local okHit, hitRemote = pcall(net.event, 'WeaponHit')
+	if not (okFire and fireRemote and okHit and hitRemote) then return end
+
+	-- The client's own claim for a shot we already claimed. Two claims on one shotId is a
+	-- contradiction nothing legitimate produces, so drop it rather than let both through.
+	kobalt.remoteFilters[hitRemote] = function(_, payload)
+		if type(payload) == 'table' and forcedShots[payload.shotId] then
+			return false
+		end
+	end
+
+	kobalt.remoteFilters[fireRemote] = function(_, payload)
+		local shot = pendingShot
+		pendingShot = nil
+
+		if not (SilentAim.Enabled and shot and type(payload) == 'table') then return end
+		-- A solve whose shot never reached the remote; do not attach it to someone else's.
+		if os.clock() - shot.at > 0.5 then return end
+
+		local origin = typeof(payload.origin) == 'Vector3' and payload.origin or shot.origin
+		local target = shot.point
+
+		if OriginShift.Enabled and typeof(target) == 'Vector3' then
+			local toTarget = target - origin
+			if toTarget.Magnitude > ShiftDistance.Value then
+				origin = target - toTarget.Unit * ShiftDistance.Value
+				payload.origin = origin
+				payload.dir = (target - origin).Unit
+			end
+		end
+
+		if ForceHit.Enabled and shot.part.Parent then
+			local distance = (shot.part.Position - origin).Magnitude
+			rememberForced(payload.shotId)
+			-- Queued, not sent inline: this runs inside the FireServer hook, so the claim has to
+			-- leave after the shot it belongs to.
+			task.defer(function()
+				kobalt.fireServer(hitRemote, {
+					shotId = payload.shotId,
+					part = shot.part,
+					hitPos = shot.part.Position,
+					hitNormal = (origin - shot.part.Position).Unit,
+					fly = flightTime(shot.stats, distance),
+					pellet = 1
+				})
+			end)
+			if Debug.Enabled then
+				print(('[KOBALT] forced hit on %s, shot %s, %.0f studs'):format(
+					shot.part.Name, tostring(payload.shotId), distance))
+			end
+		end
+	end
 end
 
 -- ── Wallbang ─────────────────────────────────────────────────────────────────
@@ -991,18 +1209,33 @@ local function setWallbang(on)
 end
 
 -- ── Drawings ─────────────────────────────────────────────────────────────────
+--
+-- The indicator tracks the locked target every frame rather than only redrawing on a shot, so it
+-- reads as a lock you can trust before you pull the trigger. Corner brackets rather than a full
+-- box, because a box around a player at distance is the same few pixels as the player.
 
-local drawConn, fovCircle, markerDot, markerLine
+local drawConn, fovCircle
+local marker = {}
 
 local function removeDrawings()
 	if drawConn then
 		drawConn:Disconnect()
 		drawConn = nil
 	end
-	for _, obj in {fovCircle, markerDot, markerLine} do
-		if obj then pcall(function() obj:Remove() end) end
+	if fovCircle then
+		pcall(function() fovCircle:Remove() end)
+		fovCircle = nil
 	end
-	fovCircle, markerDot, markerLine = nil, nil, nil
+	for _, obj in marker do
+		pcall(function() obj:Remove() end)
+	end
+	table.clear(marker)
+end
+
+local function hideMarker()
+	for key, obj in marker do
+		if key ~= 'label' or obj then obj.Visible = false end
+	end
 end
 
 -- WorldToViewportPoint's onScreen flag comes back nil on some executors, and Drawing.Visible
@@ -1011,6 +1244,54 @@ local function onScreen(point2, world, cf, viewport)
 	return (world - cf.Position):Dot(cf.LookVector) > 0
 		and point2.X >= 0 and point2.X <= viewport.X
 		and point2.Y >= 0 and point2.Y <= viewport.Y
+end
+
+-- Screen-space extents of a character, from the root and head rather than every part: two
+-- projections per frame instead of fifteen, and the result is stable while limbs animate.
+local function screenBox(camera, ent)
+	local root, head = ent.RootPart, ent.Head
+	if not (root and head and root.Parent and head.Parent) then return nil end
+	local cf = camera.CFrame
+	local viewport = camera.ViewportSize
+
+	local top = head.Position + Vector3.new(0, head.Size.Y, 0)
+	local bottom = root.Position - Vector3.new(0, (ent.HipHeight or 3), 0)
+	if (top - cf.Position):Dot(cf.LookVector) <= 0 then return nil end
+
+	local topScreen = camera:WorldToViewportPoint(top)
+	local bottomScreen = camera:WorldToViewportPoint(bottom)
+	local height = math.abs(bottomScreen.Y - topScreen.Y)
+	if height < 4 then height = 4 end
+	local width = height * 0.6
+	local centreX = (topScreen.X + bottomScreen.X) / 2
+	local minY = math.min(topScreen.Y, bottomScreen.Y)
+
+	local box = {
+		x = centreX - width / 2,
+		y = minY,
+		w = width,
+		h = height
+	}
+	if box.x + box.w < 0 or box.x > viewport.X or box.y + box.h < 0 or box.y > viewport.Y then
+		return nil
+	end
+	return box
+end
+
+local function drawBrackets(box, colour)
+	local arm = math.clamp(math.min(box.w, box.h) * 0.3, 3, 14)
+	local corners = {
+		{Vector2.new(box.x, box.y), Vector2.new(arm, 0), Vector2.new(0, arm)},
+		{Vector2.new(box.x + box.w, box.y), Vector2.new(-arm, 0), Vector2.new(0, arm)},
+		{Vector2.new(box.x, box.y + box.h), Vector2.new(arm, 0), Vector2.new(0, -arm)},
+		{Vector2.new(box.x + box.w, box.y + box.h), Vector2.new(-arm, 0), Vector2.new(0, -arm)}
+	}
+	for index, corner in corners do
+		local origin, across, down = corner[1], corner[2], corner[3]
+		local a, b = marker['c' .. index .. 'a'], marker['c' .. index .. 'b']
+		a.From, a.To, a.Color, a.Visible = origin, origin + across, colour, true
+		b.From, b.To, b.Color, b.Visible = origin, origin + down, colour, true
+	end
 end
 
 local function redraw()
@@ -1033,29 +1314,56 @@ local function redraw()
 		end
 	end
 
-	if markerDot and markerLine then
-		local point = currentPoint
-		local fresh = point and currentTarget and currentTarget.Character
-			and currentTarget.Character.Parent ~= nil
-		if not fresh then
-			markerDot.Visible = false
-			markerLine.Visible = false
-		else
-			local cf = camera.CFrame
-			local screen = camera:WorldToViewportPoint(point)
-			local flat = Vector2.new(screen.X, screen.Y)
-			local show = onScreen(flat, point, cf, viewport)
-			local colour = Color3.fromHSV(MarkerColor.Hue, MarkerColor.Sat, MarkerColor.Value)
-			markerDot.Visible = show
-			markerLine.Visible = show
-			if show then
-				markerDot.Position = flat
-				markerDot.Color = colour
-				markerLine.From = centre
-				markerLine.To = flat
-				markerLine.Color = colour
-			end
+	if not marker.label then return end
+	if not (SilentAim.Enabled and lockedTarget) then return hideMarker() end
+
+	local ent = lockedTarget
+	local character = ent.Character
+	if not (character and character.Parent) or ent.Alive == false then return hideMarker() end
+
+	local box = screenBox(camera, ent)
+	if not box then return hideMarker() end
+
+	local colour = Color3.fromHSV(MarkerColor.Hue, MarkerColor.Sat, MarkerColor.Value)
+	drawBrackets(box, colour)
+
+	local name = ent.Player and (ent.Player.DisplayName or ent.Player.Name) or 'NPC'
+	local distance = currentDist
+	if not distance then
+		local root = ent.RootPart
+		distance = root and (root.Position - camera.CFrame.Position).Magnitude or 0
+	end
+	local health = ent.Humanoid and math.floor(ent.Humanoid.Health) or nil
+	marker.label.Text = health
+		and ('%s  %dm  %dhp'):format(name, distance, health)
+		or ('%s  %dm'):format(name, distance)
+	marker.label.Position = Vector2.new(box.x + box.w / 2 - marker.label.TextBounds.X / 2, box.y - 16)
+	marker.label.Color = colour
+	marker.label.Visible = true
+
+	-- Aim point, so a shot that lands somewhere unexpected is visible as a lead or drop problem
+	-- rather than just a miss.
+	local point = currentPoint
+	if point then
+		local screen = camera:WorldToViewportPoint(point)
+		local flat = Vector2.new(screen.X, screen.Y)
+		local show = onScreen(flat, point, camera.CFrame, viewport)
+		marker.dot.Visible = show
+		if show then
+			marker.dot.Position = flat
+			marker.dot.Color = colour
 		end
+	else
+		marker.dot.Visible = false
+	end
+
+	if Snapline.Enabled then
+		marker.line.From = Vector2.new(centre.X, viewport.Y)
+		marker.line.To = Vector2.new(box.x + box.w / 2, box.y + box.h)
+		marker.line.Color = colour
+		marker.line.Visible = true
+	else
+		marker.line.Visible = false
 	end
 end
 
@@ -1075,19 +1383,37 @@ local function syncDrawings()
 		fovCircle = nil
 	end
 
-	if Marker.Enabled and not markerDot then
-		markerDot = Drawing.new('Circle')
-		markerDot.Radius = 4
-		markerDot.Filled = true
-		markerDot.NumSides = 16
-		markerDot.Transparency = 1
-		markerLine = Drawing.new('Line')
-		markerLine.Thickness = 1
-		markerLine.Transparency = 1
-	elseif not Marker.Enabled and markerDot then
-		pcall(function() markerDot:Remove() end)
-		pcall(function() markerLine:Remove() end)
-		markerDot, markerLine = nil, nil
+	if Marker.Enabled and not marker.label then
+		for index = 1, 4 do
+			for _, half in {'a', 'b'} do
+				local line = Drawing.new('Line')
+				line.Thickness = 2
+				line.Transparency = 1
+				line.Visible = false
+				marker['c' .. index .. half] = line
+			end
+		end
+		marker.line = Drawing.new('Line')
+		marker.line.Thickness = 1
+		marker.line.Transparency = 1
+		marker.line.Visible = false
+		marker.dot = Drawing.new('Circle')
+		marker.dot.Radius = 3
+		marker.dot.Filled = true
+		marker.dot.NumSides = 12
+		marker.dot.Transparency = 1
+		marker.dot.Visible = false
+		marker.label = Drawing.new('Text')
+		marker.label.Size = 13
+		marker.label.Center = false
+		marker.label.Outline = true
+		marker.label.Transparency = 1
+		marker.label.Visible = false
+	elseif not Marker.Enabled and marker.label then
+		for _, obj in marker do
+			pcall(function() obj:Remove() end)
+		end
+		table.clear(marker)
 	end
 
 	if not drawConn then
@@ -1149,6 +1475,39 @@ VisibleOnly = SilentAim:CreateToggle({
 	Name = 'Visible Only',
 	Tooltip = 'Skip targets behind cover. Ignored while Wallbang is on'
 })
+Priority = SilentAim:CreateDropdown({
+	Name = 'Priority',
+	List = {'Crosshair', 'Distance', 'Health'},
+	Tooltip = 'Crosshair takes whoever is nearest your aim, Health finishes the weakest first'
+})
+Sticky = SilentAim:CreateSlider({
+	Name = 'Stickiness',
+	Min = 0,
+	Max = 3,
+	Default = 0.7,
+	Decimal = 10,
+	Suffix = 's',
+	Tooltip = 'Holds the current target this long after someone else becomes the better pick'
+})
+ForceHit = SilentAim:CreateToggle({
+	Name = 'Force Hit',
+	Default = true,
+	Tooltip = 'Sends the hit claim directly instead of waiting for the client bullet walk to arrive'
+})
+OriginShift = SilentAim:CreateToggle({
+	Name = 'Origin Shift',
+	Tooltip = 'Claims the shot started next to the target, so the server\'s own check has no wall in the way. Riskier: the origin is client-authored but unverified here'
+})
+ShiftDistance = SilentAim:CreateSlider({
+	Name = 'Shift Distance',
+	Min = 1,
+	Max = 30,
+	Default = 4,
+	Decimal = 10,
+	Suffix = ' studs',
+	Darker = true,
+	Tooltip = 'How far short of the target the claimed origin sits'
+})
 FovCircle = SilentAim:CreateToggle({
 	Name = 'FOV Circle',
 	Default = true,
@@ -1162,8 +1521,15 @@ FovColor = SilentAim:CreateColorSlider({
 })
 Marker = SilentAim:CreateToggle({
 	Name = 'Target Marker',
+	Default = true,
 	Function = syncDrawings,
-	Tooltip = 'Marks the point the last shot was solved onto'
+	Tooltip = 'Brackets the locked target with its name, distance and health, and marks the aim point'
+})
+Snapline = SilentAim:CreateToggle({
+	Name = 'Snapline',
+	Function = function() end,
+	Darker = true,
+	Tooltip = 'Line from the bottom of the screen to the locked target'
 })
 MarkerColor = SilentAim:CreateColorSlider({
 	Name = 'Marker Color',
@@ -1186,8 +1552,11 @@ end
 vape:Clean(function()
 	kobalt.aimSolve = nil
 	wallbangActive = false
+	pendingShot = nil
 	removeDrawings()
 end)
+
+installWeaponHooks()
 
 optionsReady = true
 setWallbang(SilentAim.Enabled and Wallbang.Enabled)
@@ -1477,36 +1846,34 @@ local function deepClone(source)
 	return copy
 end
 
-local function restoreInto(target, source)
+-- Write into the table that is already there, never replace it.
+--
+-- MovementClientService copies these tables into upvalues once, at module init:
+--   local Speeds  = MovementConfig.Speeds    (MovementClientService:64)
+--   local Stamina = MovementConfig.Stamina   (MovementClientService:101)
+-- Assigning `config.Stamina = {...}` therefore changes nothing the service ever reads, which is
+-- why Infinite Stamina and No ADS Slowdown silently did nothing. SprintByClass, JumpCooldown and
+-- Lean are read live off the module (:3482, :3406, :4836) and did work -- that mismatch is what
+-- made the failure look random.
+--
+-- Values are still always derived from the pristine snapshot rather than multiplied in place, so
+-- applying twice is a no-op. The old in-place multiply is what compounded across reloads and fed
+-- the server movement guard.
+-- UsingItem is deliberately excluded: the service caps speed at `math.min(speed, Speeds.UsingItem)`
+-- while the UsingItem attribute is set (healing/consuming), so scaling it would make a stationary
+-- player read as moving at 1.5x+ the intended rate.
+local function scaleInto(target, source, mult, skip)
+	if type(target) ~= 'table' or type(source) ~= 'table' then return end
 	for key, value in pairs(source) do
-		if type(value) == 'table' and type(target[key]) == 'table' then
-			restoreInto(target[key], value)
+		if type(value) == 'table' then
+			if type(target[key]) ~= 'table' then target[key] = {} end
+			scaleInto(target[key], value, mult, skip)
+		elseif type(value) == 'number' and not skip[key] then
+			target[key] = value * mult
 		else
 			target[key] = value
 		end
 	end
-end
-
--- Never scale in place. Deriving from the pristine snapshot each time makes the result idempotent,
--- so a Vape reload (the loader re-injects on teleport) can no longer stack multipliers into the
--- config -- that compounding is what fed the server movement guard.
--- UsingItem is deliberately excluded: MovementClientService caps speed at `math.min(speed,
--- Speeds.UsingItem)` while the UsingItem attribute is set (healing/consuming), so scaling it would
--- make a stationary player read as moving at 1.5x+ the intended rate.
-local function scaleCopy(source, mult, skip)
-	local copy = deepClone(source)
-	if mult == 1 then return copy end
-	local function walk(tbl)
-		for key, value in pairs(tbl) do
-			if type(value) == 'table' then
-				walk(value)
-			elseif type(value) == 'number' and not skip[key] then
-				tbl[key] = value * mult
-			end
-		end
-	end
-	walk(copy)
-	return copy
 end
 local NEVER_SCALE = {BackwardFactor = true, UsingItem = true, MinToSprint = true, ResumeAt = true}
 
@@ -1548,7 +1915,39 @@ if movementLoaded then
 	end
 end
 local movementReady = false
-local MovementMods, InfiniteStamina, NoAdsSlowdown, NoJumpCooldown, LeanAnywhere, SpeedBoost, InstantDrop, ProneAnywhere
+local MovementMods, InfiniteStamina, NoAdsSlowdown, NoJumpCooldown, LeanAnywhere, SpeedBoost, InstantDrop, ProneAnywhere, SpoofStamina
+
+-- Shadow stamina ledger. Runs the stock drain and regen rules against the pristine snapshot so
+-- the number reported to the server keeps falling while you sprint, even though the local bar
+-- never moves. Mirrors stepStamina (MovementClientService:3879).
+local shadow = {value = nil, clock = os.clock(), restAt = 0}
+
+local function shadowStamina()
+	if not movementSaved then return nil end
+	local stock = movementSaved.stamina
+	local maximum = stock.Max or 100
+	if shadow.value == nil then shadow.value = maximum end
+
+	local now = os.clock()
+	local step = math.clamp(now - shadow.clock, 0, 0.5)
+	shadow.clock = now
+
+	local char = lplr.Character
+	local root = char and char:FindFirstChild('HumanoidRootPart')
+	local sprinting = false
+	if root and char:GetAttribute('Sprinting') == true then
+		local velocity = root.AssemblyLinearVelocity
+		sprinting = Vector2.new(velocity.X, velocity.Z).Magnitude > 1
+	end
+
+	if sprinting then
+		shadow.value = math.max(0, shadow.value - (stock.SprintDrain or 12) * step)
+		shadow.restAt = now
+	elseif now - shadow.restAt >= (stock.RegenDelay or 1) then
+		shadow.value = math.min(maximum, shadow.value + (stock.Regen or 10) * step)
+	end
+	return math.floor(shadow.value)
+end
 
 local function applyMovement()
 	if not (movementLoaded and movementReady) then return end
@@ -1556,9 +1955,9 @@ local function applyMovement()
 	local rate = MovementMods.Enabled and SpeedBoost.Value or 1
 
 	-- Everything derives from the pristine snapshot, so applying twice is a no-op instead of a stack.
-	config.Speeds = scaleCopy(movementSaved.speeds, rate, NEVER_SCALE)
-	config.SprintByClass = scaleCopy(movementSaved.sprintByClass, rate, NEVER_SCALE)
-	config.Stamina = deepClone(movementSaved.stamina)
+	scaleInto(config.Speeds, movementSaved.speeds, rate, NEVER_SCALE)
+	scaleInto(config.SprintByClass, movementSaved.sprintByClass, rate, NEVER_SCALE)
+	scaleInto(config.Stamina, movementSaved.stamina, 1, NEVER_SCALE)
 	config.JumpCooldown = movementSaved.jumpCooldown
 	config.Lean.RequireWeapon = movementSaved.leanRequire
 	MovementService.drainStamina = movementSaved.drain
@@ -1572,10 +1971,19 @@ local function applyMovement()
 	if InfiniteStamina.Enabled then
 		local stamina = config.Stamina
 		stamina.SprintDrain, stamina.SwimSprintDrain, stamina.JumpCost = 0, 0, 0
-		for kind in pairs(stamina.VaultCost) do
-			stamina.VaultCost[kind] = 0
+		if type(stamina.VaultCost) == 'table' then
+			for kind in pairs(stamina.VaultCost) do
+				stamina.VaultCost[kind] = 0
+			end
 		end
 		MovementService.drainStamina = function() end
+		-- The server runs its own stamina ledger with ServerSlack = 25 (RE/kobalt/ANTICHEAT.md
+		-- section 2.2), so claiming a full bar while sprinting diverges from it without limit and
+		-- is exactly the shape the guard looks for. Report a believable bar instead; MoveState
+		-- Governor applies this when it forwards the payload.
+		shared.__kobaltStaminaClaim = SpoofStamina.Enabled and shadowStamina or nil
+	else
+		shared.__kobaltStaminaClaim = nil
 	end
 	if NoJumpCooldown.Enabled then config.JumpCooldown = 0 end
 	if LeanAnywhere.Enabled then config.Lean.RequireWeapon = false end
@@ -1599,7 +2007,19 @@ MovementMods = vape.Categories.Blatant:CreateModule({
 	end,
 	Tooltip = 'Edits the game\'s movement config. Speed is capped inside the server guard tolerance.'
 })
-InfiniteStamina = MovementMods:CreateToggle({Name = 'Infinite Stamina', Default = true, Function = applyMovement})
+InfiniteStamina = MovementMods:CreateToggle({
+	Name = 'Infinite Stamina',
+	Default = true,
+	Function = applyMovement,
+	Tooltip = 'Zeroes sprint, jump and vault drain in the live config'
+})
+SpoofStamina = MovementMods:CreateToggle({
+	Name = 'Report Drained Stamina',
+	Default = true,
+	Function = applyMovement,
+	Darker = true,
+	Tooltip = 'Keeps the stamina sent to the server believable. Needs MoveState Governor on'
+})
 NoAdsSlowdown = MovementMods:CreateToggle({Name = 'No ADS Slowdown', Default = true, Function = applyMovement})
 NoJumpCooldown = MovementMods:CreateToggle({Name = 'No Jump Cooldown', Default = true, Function = applyMovement})
 LeanAnywhere = MovementMods:CreateToggle({Name = 'Lean Without Weapon', Function = applyMovement})
@@ -1746,21 +2166,23 @@ local function allow()
 	return true
 end
 
+local lastKey
+
 local function installHook()
 	if installed then return end
+	if not kobalt.remoteFilters then return end
 	-- relocated.Utilities.Net is a ModuleScript; require() it to get the module value and call .event()
 	local ok, remote = pcall(function()
 		return require(relocated.Utilities.Net).event('MoveState')
 	end)
 	if not ok or not remote then return end
 	installed = true
-	-- One hook on MoveState, not two. A second hook elsewhere would let either swallow the other's
-	-- send and make every counter below read wrong -- which is exactly what happened with RiskWatch.
-	local original = remote.FireServer
-	local lastKey
-	local realFire
-		realFire = hookfunction(original, function(self, payload, ...)
-			if not alive() then return realFire(self, payload, ...) end
+
+	-- Registered with base.lua's one FireServer hook rather than hooking it here. FireServer is a
+	-- single shared function behind every remote, so the old local hook saw -- and counted, and
+	-- could drop -- every other remote in the game as well as this one.
+	kobalt.remoteFilters[remote] = function(_, payload)
+		if not Governor.Enabled then return end
 		local s = stats()
 		local now = os.clock()
 		if now - s.windowStart >= 1 then
@@ -1774,7 +2196,7 @@ local function installHook()
 		-- re-sends the moment anything actually changes, and it never depends on a prior send landing.
 		if DropUnsafe and DropUnsafe.Enabled and unsafeState() then
 			s.dropped = (s.dropped or 0) + 1
-			return
+			return false
 		end
 
 		-- DEDUPE: suppress a payload identical to the last one we forwarded. This is the honest half of
@@ -1786,18 +2208,27 @@ local function installHook()
 				tostring(payload.stamina), tostring(payload.fpp))
 			if key == lastKey then
 				s.deduped = (s.deduped or 0) + 1
-				return
+				return false
 			end
 			lastKey = key
 		end
 
+		-- Infinite Stamina keeps the local bar full; this replaces the number it would otherwise
+		-- claim with one that still drains, so the payload stays inside the server's ServerSlack.
+		local claim = shared.__kobaltStaminaClaim
+		if claim and type(payload) == 'table' and payload.stamina ~= nil then
+			local ok, value = pcall(claim)
+			if ok and type(value) == 'number' then
+				payload.stamina = value
+			end
+		end
+
 		if s.sends >= ceiling() then
 			s.blocked = (s.blocked or 0) + 1
-			return
+			return false
 		end
 		s.sends += 1
-		return realFire(self, payload, ...)
-	end)
+	end
 end
 
 Governor = vape.Categories.Utility:CreateModule({
@@ -2210,6 +2641,167 @@ ShowNearby = LootFilter:CreateToggle({Name = 'Show Count', Default = true})
 shared.__kobaltLootRarity = function(itemId)
 	return {id = itemId, weight = weightOf(itemId), rare = isRare(itemId), category = categoryOf(itemId)}
 end
+end
+
+-- ===== Utility/AutoHeal.lua =====
+do
+--[[
+	Auto Heal.
+
+	There is no instant heal to build. The client only ever sends `{action = "Use", itemId = ...}`
+	(InventoryClientService:355) and the server answers with a UseState carrying `startedAt` and
+	`endsAt` (HealClientService:510). The duration, the healing and the interrupt are all server
+	owned; HealClientService.progress() just reads the server's own timestamps back. Nothing the
+	client can write shortens it, and faking the local timer would only desync the bar from the
+	heal that is actually happening.
+
+	What is worth automating is the decision: start the right item the moment you are hurt and out
+	of contact, and do not start one where it would be thrown away. Everything below goes through
+	the game's own useBest/cancel, so the traffic is identical to a player pressing the key.
+]]
+
+local relocated = cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES.Systems
+local healService
+pcall(function()
+	healService = require(relocated.Gameplay.HealSystem.SystemPackage.HealClientService)
+end)
+
+local AutoHeal, HealAt, BoostAt, OnlyWhenSafe, SafeDelay, CancelOnContact
+local status = ''
+
+-- Updated by the damage the server reports, so "in contact" means actually being shot, not just
+-- having an enemy on screen.
+local lastHit = -math.huge
+
+local function health()
+	local char = lplr.Character
+	local humanoid = char and char:FindFirstChildOfClass('Humanoid')
+	if not humanoid or humanoid.MaxHealth <= 0 then return nil end
+	return humanoid.Health / humanoid.MaxHealth * 100
+end
+
+local function boost()
+	local char = lplr.Character
+	return char and tonumber(char:GetAttribute('Boost')) or nil
+end
+
+local function healing()
+	if not healService then return false end
+	local ok, state = pcall(healService.getState)
+	return ok and state ~= nil
+end
+
+-- States the server authored where a heal cannot start, or would be cancelled the moment it did.
+local function blocked()
+	local char = lplr.Character
+	if not char or not char.Parent then return true end
+	local humanoid = char:FindFirstChildOfClass('Humanoid')
+	if not humanoid or humanoid.Health <= 0 then return true end
+	for _, attribute in {'Knocked', 'Eliminated', 'Deploy', 'InVehicle'} do
+		local value = char:GetAttribute(attribute)
+		if value ~= nil and value ~= false then return true end
+	end
+	return false
+end
+
+local function recentlyHit()
+	return os.clock() - lastHit < SafeDelay.Value
+end
+
+local function use(kind)
+    local ok, item = pcall(healService.useBest, kind)
+    return ok and item or nil
+end
+
+AutoHeal = vape.Categories.Utility:CreateModule({
+	Name = 'Auto Heal',
+	Function = function(callback)
+		if not callback then
+			status = ''
+			return
+		end
+		if not healService then
+			status = 'NOSVC'
+			vape:CreateNotification('Auto Heal', 'HealClientService unavailable', 8, 'alert')
+			return
+		end
+		repeat
+			if blocked() then
+				status = ''
+			elseif healing() then
+				-- Finishing one costs nothing; being shot through it wastes the item, because the
+				-- server cancels on damage anyway and the charge is already spent.
+				status = 'healing'
+				if CancelOnContact.Enabled and recentlyHit() then
+					pcall(healService.cancel)
+					status = 'cancelled'
+				end
+			elseif OnlyWhenSafe.Enabled and recentlyHit() then
+				status = 'in contact'
+			else
+				local hp = health()
+				local bp = boost()
+				local used
+				if hp and hp <= HealAt.Value then
+					used = use('Health')
+				end
+				if not used and bp and bp <= BoostAt.Value then
+					used = use('Boost')
+				end
+				status = used or ''
+			end
+			task.wait(0.25)
+		until not AutoHeal.Enabled or not alive()
+		status = ''
+	end,
+	ExtraText = function()
+		return status ~= '' and status or nil
+	end,
+	Tooltip = 'Starts the right heal or boost when you need one. Heal duration is server-owned and cannot be shortened'
+})
+HealAt = AutoHeal:CreateSlider({
+	Name = 'Heal Below',
+	Min = 10,
+	Max = 99,
+	Default = 70,
+	Suffix = '% hp'
+})
+BoostAt = AutoHeal:CreateSlider({
+	Name = 'Boost Below',
+	Min = 0,
+	Max = 99,
+	Default = 0,
+	Suffix = '% boost',
+	Tooltip = '0 never tops up boost'
+})
+OnlyWhenSafe = AutoHeal:CreateToggle({
+	Name = 'Only When Safe',
+	Default = true,
+	Tooltip = 'Wait until you have not taken damage for a moment'
+})
+SafeDelay = AutoHeal:CreateSlider({
+	Name = 'Safe After',
+	Min = 0.5,
+	Max = 10,
+	Default = 3,
+	Decimal = 10,
+	Suffix = 's',
+	Darker = true
+})
+CancelOnContact = AutoHeal:CreateToggle({
+	Name = 'Cancel When Shot',
+	Default = true,
+	Tooltip = 'Stop a heal that is about to be interrupted anyway, so the item is not spent'
+})
+
+-- DamageTaken is the server telling us we were hit, which is the one honest contact signal
+-- available; it is already a broadcast the client receives (WeaponClientService:3929).
+pcall(function()
+	local net = require(cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES.Utilities.Net)
+	vape:Clean(net.event('DamageTaken').OnClientEvent:Connect(function()
+		lastHit = os.clock()
+	end))
+end)
 end
 
 -- ===== Utility/Trolls.lua =====
