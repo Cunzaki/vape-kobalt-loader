@@ -2131,7 +2131,10 @@ local function applyGroup(parts, enabled, colorSlider, transSlider, materialGrou
 		if part.Parent then
 			if mat then part.Material = mat end
 			if color then part.Color = color end
-			part.Transparency = trans
+			-- Parts that were already invisible (hitboxes, root) must stay hidden.
+			if originals[part] and originals[part].Transparency < 0.99 then
+				part.Transparency = trans
+			end
 		end
 	end
 end
