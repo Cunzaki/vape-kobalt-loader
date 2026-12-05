@@ -797,16 +797,51 @@ local ballistics = kobalt.ballistics
 local FALLBACK_SPEED = 2222
 local SilentAim, Target, Range, MaxAngle, HitChance, Wallbang, AimPart, VisibleOnly
 local Priority, Sticky, ForceHit, OriginShift, ShiftDistance
-local FovCircle, FovColor, Marker, MarkerColor, Snapline, Debug
+local FovCircle, FovColor, FollowMouse, StatusText, Marker, MarkerColor, Snapline, Debug
 
 local currentTarget, currentPoint, currentDist
 local lockedTarget, lockedUntil = nil, 0
 local rollUntil, rollPass = 0, false
 
+-- Last time origin shift actually rewrote a payload, and by how much. The status line reads it;
+-- without it there is no way to tell an armed shift from one that is being applied.
+local lastShift = {at = 0, distance = 0}
+
 -- A Default = true toggle runs its Function during creation, before the local it is being
 -- assigned to exists, and before any option declared after it exists at all. Nothing that reads
 -- an option may run until the module is fully built; the last line of the file flips this.
 local optionsReady = false
+
+-- ── Aim reference ────────────────────────────────────────────────────────────
+--
+-- The angle test is measured from wherever the cursor is rather than from the middle of the
+-- screen, so the circle drawn around the cursor is genuinely the set of targets that can be
+-- taken. While the mouse is locked -- which is every first-person moment -- GetMouseLocation
+-- already sits at the centre, so this changes nothing there and only shows up with a free cursor.
+
+local guiService = cloneref(game:GetService('GuiService'))
+
+local function aimScreenPoint(camera)
+	local viewport = camera.ViewportSize
+	local centre = Vector2.new(viewport.X / 2, viewport.Y / 2)
+	if not (optionsReady and FollowMouse.Enabled) then return centre end
+	local point = inputService:GetMouseLocation()
+	-- (0, 0) is what comes back before the cursor has ever moved.
+	if point.X <= 0 and point.Y <= 0 then return centre end
+	return point
+end
+
+-- The direction the angle limit is measured along. ViewportPointToRay takes coordinates with the
+-- topbar inset already removed, which GetMouseLocation includes.
+local function aimReference(camera, camDir)
+	local point = aimScreenPoint(camera)
+	local inset = guiService:GetGuiInset()
+	local ok, ray = pcall(camera.ViewportPointToRay, camera, point.X - inset.X, point.Y - inset.Y)
+	if ok and typeof(ray) == 'Ray' and ray.Direction.Magnitude > 0.0001 then
+		return ray.Direction.Unit
+	end
+	return camDir
+end
 
 -- ── Target selection ─────────────────────────────────────────────────────────
 
@@ -1031,7 +1066,9 @@ local function aimSolve(camDir)
 	local unit = camDir.Unit
 	local origin = shotOrigin(camera.CFrame.Position, unit)
 
-	local pick = pickTarget(origin, unit)
+	-- Selection is judged against the cursor; the shot still leaves along the direction the game
+	-- built, which is what the solver replaces below.
+	local pick = pickTarget(origin, aimReference(camera, unit))
 	if not pick then return nil end
 
 	local stats = weaponStats()
@@ -1141,6 +1178,7 @@ local function installWeaponHooks()
 				origin = target - toTarget.Unit * ShiftDistance.Value
 				payload.origin = origin
 				payload.dir = (target - origin).Unit
+				lastShift.at, lastShift.distance = os.clock(), (target - origin).Magnitude
 			end
 		end
 
@@ -1216,6 +1254,41 @@ end
 
 local drawConn, fovCircle
 local marker = {}
+local status = {}
+
+local CLEAR_COLOUR = Color3.fromRGB(120, 230, 140)
+local WARN_COLOUR = Color3.fromRGB(240, 190, 90)
+local BLOCKED_COLOUR = Color3.fromRGB(235, 110, 110)
+local IDLE_COLOUR = Color3.fromRGB(150, 160, 175)
+
+-- Whether the locked target can actually be shot from where the bullet will leave. Worth saying
+-- out loud: with Wallbang on, "no line" is not a miss, which is why the two read differently.
+local function visibilityState()
+	local ent = lockedTarget
+	if not (SilentAim.Enabled and ent) then return nil end
+	if not (ent.Character and ent.Character.Parent) then return nil end
+	local part = aimPart(ent)
+	if not (part and part.Parent) then return nil end
+	local camera = workspace.CurrentCamera
+	if not camera then return nil end
+
+	local cf = camera.CFrame
+	if canSee(shotOrigin(cf.Position, cf.LookVector), part) then
+		return 'VISIBLE', CLEAR_COLOUR
+	end
+	if wallbangActive then return 'THROUGH WALL', WARN_COLOUR end
+	return 'NO LINE', BLOCKED_COLOUR
+end
+
+-- Armed versus actually applied. A shift only happens when the target is further away than the
+-- shift distance, so at close range the toggle is on and nothing is being rewritten.
+local function shiftState()
+	if not (SilentAim.Enabled and OriginShift.Enabled) then return nil end
+	if os.clock() - lastShift.at < 0.4 then
+		return ('ORIGIN SHIFT  %.1f studs'):format(lastShift.distance), CLEAR_COLOUR
+	end
+	return 'ORIGIN SHIFT  armed', IDLE_COLOUR
+end
 
 local function removeDrawings()
 	if drawConn then
@@ -1230,6 +1303,10 @@ local function removeDrawings()
 		pcall(function() obj:Remove() end)
 	end
 	table.clear(marker)
+	for _, obj in status do
+		pcall(function() obj:Remove() end)
+	end
+	table.clear(status)
 end
 
 local function hideMarker()
@@ -1301,6 +1378,8 @@ local function redraw()
 	if not camera then return end
 	local viewport = camera.ViewportSize
 	local centre = Vector2.new(viewport.X / 2, viewport.Y / 2)
+	local aim = aimScreenPoint(camera)
+	local radius = 0
 
 	if fovCircle then
 		-- A cone at or past 180 degrees covers the whole screen, so there is no circle to draw.
@@ -1308,9 +1387,31 @@ local function redraw()
 		fovCircle.Visible = show
 		if show then
 			local halfFov = math.rad(camera.FieldOfView / 2)
-			fovCircle.Position = centre
-			fovCircle.Radius = math.tan(math.rad(MaxAngle.Value / 2)) / math.tan(halfFov) * (viewport.Y / 2)
+			radius = math.tan(math.rad(MaxAngle.Value / 2)) / math.tan(halfFov) * (viewport.Y / 2)
+			fovCircle.Position = aim
+			fovCircle.Radius = radius
 			fovCircle.Color = Color3.fromHSV(FovColor.Hue, FovColor.Sat, FovColor.Value)
+		end
+	end
+
+	-- Stacked under the circle, so both lines sit with the cone they describe rather than in a
+	-- corner you have to look away to read.
+	if status.vis then
+		local y = aim.Y + math.max(radius, 14) + 6
+		local visText, visColour = visibilityState()
+		status.vis.Visible = visText ~= nil
+		if visText then
+			status.vis.Text = visText
+			status.vis.Color = visColour
+			status.vis.Position = Vector2.new(aim.X - status.vis.TextBounds.X / 2, y)
+			y += 15
+		end
+		local shiftText, shiftColour = shiftState()
+		status.shift.Visible = shiftText ~= nil
+		if shiftText then
+			status.shift.Text = shiftText
+			status.shift.Color = shiftColour
+			status.shift.Position = Vector2.new(aim.X - status.shift.TextBounds.X / 2, y)
 		end
 	end
 
@@ -1369,7 +1470,7 @@ end
 
 local function syncDrawings()
 	if not optionsReady then return end
-	local want = alive() and (FovCircle.Enabled or Marker.Enabled)
+	local want = alive() and (FovCircle.Enabled or Marker.Enabled or StatusText.Enabled)
 	if not want then return removeDrawings() end
 
 	if FovCircle.Enabled and not fovCircle then
@@ -1381,6 +1482,23 @@ local function syncDrawings()
 	elseif not FovCircle.Enabled and fovCircle then
 		pcall(function() fovCircle:Remove() end)
 		fovCircle = nil
+	end
+
+	if StatusText.Enabled and not status.vis then
+		for _, key in {'vis', 'shift'} do
+			local text = Drawing.new('Text')
+			text.Size = 13
+			text.Center = false
+			text.Outline = true
+			text.Transparency = 1
+			text.Visible = false
+			status[key] = text
+		end
+	elseif not StatusText.Enabled and status.vis then
+		for _, obj in status do
+			pcall(function() obj:Remove() end)
+		end
+		table.clear(status)
 	end
 
 	if Marker.Enabled and not marker.label then
@@ -1518,6 +1636,19 @@ FovColor = SilentAim:CreateColorSlider({
 	Name = 'FOV Color',
 	Function = function() end,
 	Darker = true
+})
+FollowMouse = SilentAim:CreateToggle({
+	Name = 'FOV Follows Mouse',
+	Default = true,
+	Function = function() end,
+	Darker = true,
+	Tooltip = 'Measures the angle from the cursor instead of the screen centre. No effect while the mouse is locked'
+})
+StatusText = SilentAim:CreateToggle({
+	Name = 'Status Text',
+	Default = true,
+	Function = syncDrawings,
+	Tooltip = 'Shows under the circle whether the target has a clear line, and what origin shift is doing'
 })
 Marker = SilentAim:CreateToggle({
 	Name = 'Target Marker',
