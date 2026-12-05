@@ -220,6 +220,8 @@ local function patchCompiledChunk(source)
 	source = replaceAllPlain(source, 'CircleObject.Visible = SilentAim.Enabled and Mode.Value == \'Mouse\'', 'CircleObject.Visible = SilentAim.Enabled')
 	-- FOV w2s fix: bind at priority 1 so FOV is set before ESP's RenderStepped reads it.
 	source = replaceAllPlain(source, FOV_RS, FOV_RS_FIX)
+	-- Reinject button: load this loader instead of the upstream one, which would drop the KOBALT build.
+	source = replaceAllPlain(source, "loadstring(game:HttpGet('https://raw.githubusercontent.com/7GrandDadPGN/VapeCompiled/'..readfile('newvape/profiles/commit.txt')..'/loader.lua', true))()", "loadstring(game:HttpGet('https://raw.githubusercontent.com/Cunzaki/vape-kobalt-loader/main/local_loadstring.lua', true))()")
 	return source
 end
 
@@ -301,6 +303,8 @@ writefile('newvape/libraries/entity.lua', entitySource)
 if shared.vape then
 	shared.vape:Uninject()
 end
+shared.__kobaltGen = (shared.__kobaltGen or 0) + 1
+shared.vapeLoader = "loadstring(game:HttpGet('https://raw.githubusercontent.com/Cunzaki/vape-kobalt-loader/main/local_loadstring.lua', true))()"
 
 local vape = loadstring(patchCompiledChunk(fetchAsset('guis/new.lua')), 'gui')()
 shared.vape = vape
@@ -358,6 +362,8 @@ local targetinfo = vape.Libraries.targetinfo
 local sessioninfo = vape.Libraries.sessioninfo
 local whitelist = vape.Libraries.whitelist
 local kobalt = {}
+local GEN = shared.__kobaltGen
+local function alive() return GEN == shared.__kobaltGen end
 
 local vapeEvents = setmetatable({}, {
 	__index = function(self, index)
@@ -442,8 +448,16 @@ pcall(function()
 	getLiveStats = WeaponService.getStats
 end)
 
-local original = loaded and {cone = Ballistics.cone, position = Ballistics.position, elevate = Ballistics.elevate} or {}
-local cameraOriginal = CameraService and {addRecoil = CameraService.addRecoil, kick = CameraService.kick, shake = CameraService.shake} or {}
+local store = shared.__kobaltGunOriginals or {}
+shared.__kobaltGunOriginals = store
+if loaded and not store.ballistics then
+	store.ballistics = {cone = Ballistics.cone, position = Ballistics.position, elevate = Ballistics.elevate}
+end
+if CameraService and not store.camera then
+	store.camera = {addRecoil = CameraService.addRecoil, kick = CameraService.kick, shake = CameraService.shake}
+end
+local original = store.ballistics or {}
+local cameraOriginal = store.camera or {}
 local STAT_KEYS = {'recoil', 'aimPunch', 'v0', 'drag', 'sway', 'equipTime', 'adsTime', 'tbs', 'tbsByMode'}
 local savedStats = {}
 local flags = {spread = false, recoil = false, drop = false, flinch = false, instant = false, sway = false, equip = false, ads = false, rate = 1, bloom = false}
@@ -534,11 +548,11 @@ end
 -- so patching only `get(id)` leaves the equipped, attachment-keyed table untouched and every toggle
 -- silently does nothing while wearing attachments. Wrapping get() patches each table as the game
 -- first asks for it, with no polling and no need to rebuild the sig ourselves.
-local originalGet = loaded and WeaponStats.get
-if originalGet then
+store.statsGet = store.statsGet or (loaded and WeaponStats.get)
+if store.statsGet then
 	WeaponStats.get = function(id, attachments)
-		local stats = originalGet(id, attachments)
-		if ready then patch(stats) end
+		local stats = store.statsGet(id, attachments)
+		if ready and alive() then patch(stats) end
 		return stats
 	end
 end
@@ -745,7 +759,7 @@ pcall(function()
 	local hitboxModule = require(game:GetService('ReplicatedStorage').RELOCATED_MODULES.Systems.Gameplay.WeaponSystem.SystemPackage.Hitbox)
 	local origPT = hitboxModule.passThrough
 	realOrigPT = hookfunction(origPT, function(part)
-		if not wallbangActive then return realOrigPT(part) end
+		if not (wallbangActive and alive()) then return realOrigPT(part) end
 		if realOrigPT(part) then return true end          -- dead / eliminated / VehSoft
 		if typeof(part) ~= 'Instance' or not part:IsA('BasePart') then return false end
 		-- Keep vehicle chassis solid so drivers can't be shot through it.
@@ -776,7 +790,7 @@ end
 
 local function hookRaycast()
 	namecallHook = hookmetamethod(workspace, '__namecall', function(self, ...)
-		if self ~= workspace or getnamecallmethod() ~= 'Raycast' then
+		if not alive() or self ~= workspace or getnamecallmethod() ~= 'Raycast' then
 			return namecallHook(self, ...)
 		end
 		local origin, direction, params = ...
@@ -818,7 +832,7 @@ local function hideVisuals()
 end
 
 local function updateVisuals()
-	if not (visuals and SilentAim.Enabled and OriginShift.Enabled) then return hideVisuals() end
+	if not (alive() and visuals and SilentAim.Enabled and OriginShift.Enabled) then return hideVisuals() end
 	local cf = gameCamera.CFrame
 	local ent = scan(cf.Position, cf.LookVector)
 	if not ent then return hideVisuals() end
@@ -1072,7 +1086,7 @@ btHook = hookmetamethod(workspace, '__namecall', function(self, ...)
 	-- Cache method name before the chain call in case the context is consumed.
 	local method = getnamecallmethod()
 	local result = btHook(self, ...)
-	if not BulletTracers.Enabled or self ~= workspace or method ~= 'Raycast' then
+	if not alive() or not BulletTracers.Enabled or self ~= workspace or method ~= 'Raycast' then
 		return result
 	end
 	local origin, direction = ...
@@ -1274,13 +1288,17 @@ if movementLoaded then
 		movementSaved.stamina = pristine.stamina
 		movementSaved.jumpCooldown = pristine.jumpCooldown
 		movementSaved.leanRequire = pristine.leanRequire
+		movementSaved.drain = pristine.drain or movementSaved.drain
+		movementSaved.setStance = pristine.setStance or movementSaved.setStance
 	else
 		shared[pristineKey] = {
 			speeds = movementSaved.speeds,
 			sprintByClass = movementSaved.sprintByClass,
 			stamina = movementSaved.stamina,
 			jumpCooldown = movementSaved.jumpCooldown,
-			leanRequire = movementSaved.leanRequire
+			leanRequire = movementSaved.leanRequire,
+			drain = movementSaved.drain,
+			setStance = movementSaved.setStance
 		}
 	end
 end
@@ -1372,7 +1390,7 @@ InstantDrop = MovementMods:CreateToggle({
 				end
 			end
 			task.wait(0.1)
-		until not InstantDrop.Enabled
+		until not InstantDrop.Enabled or not alive()
 	end,
 	Tooltip = 'Automatically teleports to ground when falling fast (>80 studs/s) or during skydive'
 })
@@ -1485,7 +1503,9 @@ local function installHook()
 	-- send and make every counter below read wrong -- which is exactly what happened with RiskWatch.
 	local original = remote.FireServer
 	local lastKey
-	hookfunction(original, function(self, payload, ...)
+	local realFire
+		realFire = hookfunction(original, function(self, payload, ...)
+			if not alive() then return realFire(self, payload, ...) end
 		local s = stats()
 		local now = os.clock()
 		if now - s.windowStart >= 1 then
@@ -1521,7 +1541,7 @@ local function installHook()
 			return
 		end
 		s.sends += 1
-		return original(self, payload, ...)
+		return realFire(self, payload, ...)
 	end)
 end
 
@@ -1546,7 +1566,7 @@ Governor = vape.Categories.Utility:CreateModule({
 				status = ('%d/s'):format(math.floor(maxRate() + 0.5))
 			end
 			task.wait(0.5)
-		until not Governor.Enabled
+		until not Governor.Enabled or not alive()
 		status = ''
 	end,
 	ExtraText = function()
@@ -1797,7 +1817,7 @@ Dashboard = vape.Categories.Utility:CreateModule({
 			if store then moveSends = store.sends end
 			update()
 			task.wait(0.25)
-		until not Dashboard.Enabled
+		until not Dashboard.Enabled or not alive()
 		status = ''
 	end,
 	ExtraText = function()
@@ -1918,7 +1938,7 @@ LootFilter = vape.Categories.Utility:CreateModule({
 				status = ('%d/%d'):format(stats.taken, stats.seen)
 			end
 			task.wait(0.35)
-		until not LootFilter.Enabled
+		until not LootFilter.Enabled or not alive()
 		status = ''
 	end,
 	ExtraText = function()
@@ -1993,7 +2013,7 @@ Trolls = vape.Categories.Utility:CreateModule({
 				sendLean(flip and 1 or -1)
 			end
 			task.wait(1 / TrollRate.Value)
-		until not Trolls.Enabled
+		until not Trolls.Enabled or not alive()
 		resetTrolls()
 	end,
 	Tooltip = 'Movement trolls other players can see, capped below the game\'s own network rate'
@@ -2065,7 +2085,8 @@ local function getArmParts(char)
 	return parts
 end
 
-local originals = {} -- [part] = {Material, Color, Transparency}
+local originals = shared.__kobaltVmOriginals or setmetatable({}, {__mode = 'k'})
+shared.__kobaltVmOriginals = originals
 
 local function saveOriginals(parts)
 	for _, part in parts do
@@ -2156,7 +2177,6 @@ end
 local function onCharacter()
 	-- Wait one frame for the weapon to attach after respawn
 	task.wait(0.5)
-	originals = {}
 	apply()
 end
 
@@ -2177,7 +2197,13 @@ ViewmodelChanger = vape.Categories.Render:CreateModule({
 		repeat
 			task.wait(0.5)
 			apply()
-		until not ViewmodelChanger.Enabled
+		until not ViewmodelChanger.Enabled or not alive()
+		if not alive() then
+			local char = lplr.Character
+			restoreParts(getArmParts(char))
+			restoreParts(collectParts(getWeaponModel(char)))
+			restoreParts(getViewmodelParts())
+		end
 	end,
 	ExtraText = function() return 'KOBALT' end,
 	Tooltip = 'Change weapon and arm material, color, and transparency separately'
@@ -2304,7 +2330,7 @@ SpreadIndicator = vape.Categories.Render:CreateModule({
 				circle.Transparency = 1
 			end
 			task.wait(0.05)
-		until not SpreadIndicator.Enabled
+		until not SpreadIndicator.Enabled or not alive()
 		circle.Visible = false
 	end,
 	ExtraText = function() return 'KOBALT' end,
