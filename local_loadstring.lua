@@ -1435,7 +1435,6 @@ SpeedBoost = MovementMods:CreateSlider({
 local dropOn = false
 InstantDrop = MovementMods:CreateToggle({
 	Name = 'Instant Drop',
-	Default = true,
 	Function = function(callback)
 		dropOn = callback
 		if not callback then return end
