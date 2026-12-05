@@ -660,6 +660,8 @@ local AimTorso
 local OriginShift
 local Visualizer
 local VisualColor
+local FovCircle
+local FovColor
 local Debug
 local namecallHook
 local rollUntil = 0
@@ -892,6 +894,42 @@ local function setVisualizer(on)
 	visualConn = runService.RenderStepped:Connect(updateVisuals)
 end
 
+-- ── FOV circle ───────────────────────────────────────────────────────────────
+local fovConn
+local fovCircle
+
+local function updateFov()
+	if not fovCircle then return end
+	if not (alive() and SilentAim.Enabled) or MaxAngle.Value >= 180 then
+		fovCircle.Visible = false
+		return
+	end
+	local vp = gameCamera.ViewportSize
+	local halfFov = math.rad(gameCamera.FieldOfView / 2)
+	local halfCone = math.rad(MaxAngle.Value / 2)
+	fovCircle.Position = Vector2.new(vp.X / 2, vp.Y / 2)
+	fovCircle.Radius = math.tan(halfCone) / math.tan(halfFov) * (vp.Y / 2)
+	fovCircle.Color = Color3.fromHSV(FovColor.Hue, FovColor.Sat, FovColor.Value)
+	fovCircle.Visible = true
+end
+
+local function setFov(on)
+	if fovConn then
+		fovConn:Disconnect()
+		fovConn = nil
+	end
+	if fovCircle then
+		pcall(function() fovCircle:Remove() end)
+		fovCircle = nil
+	end
+	if not on then return end
+	fovCircle = Drawing.new('Circle')
+	fovCircle.Thickness = 1
+	fovCircle.NumSides = 100
+	fovCircle.Filled = false
+	fovConn = runService.RenderStepped:Connect(updateFov)
+end
+
 SilentAim = vape.Categories.Combat:CreateModule({
 	Name = 'SilentAim',
 	Function = function(callback)
@@ -951,6 +989,16 @@ VisualColor = SilentAim:CreateColorSlider({
 	Function = function() end,
 	Darker = true
 })
+FovCircle = SilentAim:CreateToggle({
+	Name = 'FOV Circle',
+	Function = setFov,
+	Tooltip = 'Draws the Max Angle cone around the crosshair'
+})
+FovColor = SilentAim:CreateColorSlider({
+	Name = 'FOV Color',
+	Function = function() end,
+	Darker = true
+})
 
 Debug = vape.Categories.Combat:CreateModule({
 	Name = 'KOBALT Debug',
@@ -961,6 +1009,7 @@ Debug = vape.Categories.Combat:CreateModule({
 
 vape:Clean(function()
 	setVisualizer(false)
+	setFov(false)
 end)
 
 hookRaycast()
@@ -1354,9 +1403,9 @@ MovementMods = vape.Categories.Blatant:CreateModule({
 	end,
 	Tooltip = 'Edits the game\'s movement config. Speed is capped inside the server guard tolerance.'
 })
-InfiniteStamina = MovementMods:CreateToggle({Name = 'Infinite Stamina', Function = applyMovement})
-NoAdsSlowdown = MovementMods:CreateToggle({Name = 'No ADS Slowdown', Function = applyMovement})
-NoJumpCooldown = MovementMods:CreateToggle({Name = 'No Jump Cooldown', Function = applyMovement})
+InfiniteStamina = MovementMods:CreateToggle({Name = 'Infinite Stamina', Default = true, Function = applyMovement})
+NoAdsSlowdown = MovementMods:CreateToggle({Name = 'No ADS Slowdown', Default = true, Function = applyMovement})
+NoJumpCooldown = MovementMods:CreateToggle({Name = 'No Jump Cooldown', Default = true, Function = applyMovement})
 LeanAnywhere = MovementMods:CreateToggle({Name = 'Lean Without Weapon', Function = applyMovement})
 ProneAnywhere = MovementMods:CreateToggle({Name = 'Prone Anywhere', Function = applyMovement, Tooltip = 'Bypasses the geometry checks that normally block going prone'})
 SpeedBoost = MovementMods:CreateSlider({
@@ -1364,12 +1413,13 @@ SpeedBoost = MovementMods:CreateSlider({
 	Min = 1,
 	Max = 1.5,
 	Decimal = 100,
-	Default = 1,
+	Default = 1.3,
 	Function = applyMovement,
 	Suffix = 'x'
 })
 InstantDrop = MovementMods:CreateToggle({
 	Name = 'Instant Drop',
+	Default = true,
 	Function = function(callback)
 		if not callback then return end
 		repeat
