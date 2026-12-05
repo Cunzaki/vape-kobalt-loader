@@ -1430,10 +1430,14 @@ SpeedBoost = MovementMods:CreateSlider({
 	Function = applyMovement,
 	Suffix = 'x'
 })
+-- Default-on toggles run Function before the assignment below returns, so the loop reads this flag
+-- instead of InstantDrop.Enabled (which would still be nil at that point).
+local dropOn = false
 InstantDrop = MovementMods:CreateToggle({
 	Name = 'Instant Drop',
 	Default = true,
 	Function = function(callback)
+		dropOn = callback
 		if not callback then return end
 		repeat
 			local char = lplr.Character
@@ -1453,7 +1457,7 @@ InstantDrop = MovementMods:CreateToggle({
 				end
 			end
 			task.wait(0.1)
-		until not InstantDrop.Enabled or not alive()
+		until not dropOn or not alive()
 	end,
 	Tooltip = 'Automatically teleports to ground when falling fast (>80 studs/s) or during skydive'
 })
