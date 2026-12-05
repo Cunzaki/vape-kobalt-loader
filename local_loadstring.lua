@@ -220,26 +220,6 @@ local function patchCompiledChunk(source)
 	source = replaceAllPlain(source, 'CircleObject.Visible = SilentAim.Enabled and Mode.Value == \'Mouse\'', 'CircleObject.Visible = SilentAim.Enabled')
 	-- FOV w2s fix: bind at priority 1 so FOV is set before ESP's RenderStepped reads it.
 	source = replaceAllPlain(source, FOV_RS, FOV_RS_FIX)
-	-- SilentAim: targetPart was declared AFTER getTarget, so getTarget's closure couldn't
-	-- see it (Lua lexical scoping). Move it above getTarget so the reference resolves.
-	source = replaceAllPlain(
-		source,
-		'return theirTeam ~= myTeam\nend\n\nlocal function getTarget()',
-		'return theirTeam ~= myTeam\nend\n\nlocal function targetPart(ent)\n\tif AimTorso and AimTorso.Enabled then\n\t\tlocal torso = ent.Character and ent.Character:FindFirstChild(\'Torso\')\n\t\tif torso then return torso end\n\tend\n\treturn ent.Head\nend\n\nlocal function getTarget()'
-	)
-	-- Remove the duplicate targetPart that follows leadPosition in the compiled source.
-	source = replaceAllPlain(
-		source,
-		'\nlocal function targetPart(ent)\n\tif AimTorso and AimTorso.Enabled then\n\t\tlocal torso = ent.Character and ent.Character:FindFirstChild(\'Torso\')\n\t\tif torso then return torso end\n\tend\n\treturn ent.Head\nend\n\nlocal function leadPosition(',
-		'\n\nlocal function leadPosition('
-	)
-	-- BulletTracers: reject steep-downward rays (physics/fall-detection) that were
-	-- falsely triggering tracers during skydiving.
-	source = replaceAllPlain(
-		source,
-		'if typeof(direction) ~= \'Vector3\' or direction.Magnitude < AIM_RAY_MIN then\n\t\treturn result\n\tend',
-		'if typeof(direction) ~= \'Vector3\' or direction.Magnitude < AIM_RAY_MIN then\n\t\treturn result\n\tend\n\tif direction.Unit.Y < -0.85 then return result end'
-	)
 	return source
 end
 
@@ -659,19 +639,21 @@ do
 local SilentAim
 local Target
 local Range
+local MaxAngle
 local HitChance
-local CircleColor
-local CircleTransparency
-local CircleFilled
-local CircleObject
 local Wallbang
 local AimTorso
+local Visualizer
+local VisualColor
 local Debug
 local namecallHook
 local rollUntil = 0
 local rollPass = false
 
 local FALLBACK_SPEED = 2222
+local SHIFT = 2
+local AIM_RAY_MIN = 2000
+
 local weaponService
 pcall(function()
 	weaponService = require(cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES.Systems.Gameplay.WeaponSystem.SystemPackage.WeaponClientService)
@@ -681,13 +663,6 @@ local function bulletSpeed()
 	local stats = weaponService and weaponService.getStats()
 	local v0 = stats and stats.v0
 	return type(v0) == 'number' and v0 > 1 and v0 or FALLBACK_SPEED
-end
-
-local function getMousePosition()
-	if inputService.TouchEnabled then
-		return gameCamera.ViewportSize / 2
-	end
-	return inputService:GetMouseLocation()
 end
 
 local function isEnemy(ent)
@@ -701,8 +676,6 @@ local function isEnemy(ent)
 	return theirTeam ~= myTeam
 end
 
--- Must be declared before getTarget and leadPosition (Lua lexical scoping: closures
--- can only close over locals that exist at the point the function is defined).
 local function targetPart(ent)
 	if AimTorso and AimTorso.Enabled then
 		local torso = ent.Character and ent.Character:FindFirstChild('Torso')
@@ -711,9 +684,19 @@ local function targetPart(ent)
 	return ent.Head
 end
 
-local function getTarget()
-	local mouse = getMousePosition()
-	local best, bestDist
+local function leadPosition(ent, origin, part)
+	local pos = part.Position
+	local velocity = ent.RootPart.AssemblyLinearVelocity
+	local flight = (pos - origin).Magnitude / bulletSpeed()
+	return pos + velocity * flight
+end
+
+-- Scans every enemy in any direction. Score is the angle from the aim direction, so the
+-- target nearest the crosshair wins; MaxAngle 360 means no direction is excluded.
+local function scan(origin, aimDir)
+	local limit = math.rad(MaxAngle.Value / 2)
+	local range = Range.Value
+	local best, bestAngle
 	for _, ent in entitylib.List do
 		if ent.Character == lplr.Character then continue end
 		if not ent.Head or not ent.RootPart then continue end
@@ -722,11 +705,13 @@ local function getTarget()
 		if ent.Player and not Target.Players.Enabled then continue end
 		if not isEnemy(ent) then continue end
 		local part = targetPart(ent)
-		local pos, vis = gameCamera:WorldToViewportPoint(part.Position)
-		if not vis and pos.Z <= 0 then continue end
-		local dist = (Vector2.new(pos.X, pos.Y) - mouse).Magnitude
-		if dist <= Range.Value and (not bestDist or dist < bestDist) then
-			best, bestDist = ent, dist
+		if not part then continue end
+		local offset = part.Position - origin
+		local dist = offset.Magnitude
+		if dist < 0.5 or dist > range then continue end
+		local angle = math.acos(math.clamp(aimDir:Dot(offset / dist), -1, 1))
+		if angle <= limit and (not bestAngle or angle < bestAngle) then
+			best, bestAngle = ent, angle
 		end
 	end
 	return best
@@ -739,14 +724,6 @@ local function rollPassed()
 		rollUntil = now + 0.25
 	end
 	return rollPass
-end
-
-local function leadPosition(ent, origin)
-	local part = targetPart(ent)
-	local pos = part and part.Position or ent.Head.Position
-	local velocity = ent.RootPart.AssemblyLinearVelocity
-	local flight = (pos - origin).Magnitude / bulletSpeed()
-	return pos + velocity * flight
 end
 
 -- ── Wallbang ─────────────────────────────────────────────────────────────────
@@ -786,18 +763,12 @@ local function setWallbang(on)
 end
 
 -- ── Aim-ray hook ─────────────────────────────────────────────────────────────
--- The weapon aim ray: workspace:Raycast(camPos + dir*k, dir*3000, FilterParams)
--- Magnitude >= 2000 and direction roughly aligned with the camera.
+-- The weapon aim ray: workspace:Raycast(camPos + dir*k, dir*3000, FilterParams).
 -- Skydive/movement ground-detection rays point almost straight down (Y < -0.85)
--- and use CollisionGroup="BodyRay" params; we exclude them by direction alone.
-
-local AIM_RAY_MIN = 2000
-
+-- and are excluded by direction.
 local function isAimRay(direction)
 	if typeof(direction) ~= 'Vector3' then return false end
 	if direction.Magnitude < AIM_RAY_MIN then return false end
-	-- Reject downward rays fired by movement/parachute systems.
-	-- Weapon aim rays follow the camera; freefall detection points straight down.
 	if direction.Unit.Y < -0.85 then return false end
 	return true
 end
@@ -812,21 +783,20 @@ local function hookRaycast()
 			return namecallHook(self, ...)
 		end
 		if SilentAim.Enabled and rollPassed() then
-			local ent = getTarget()
+			local ent = scan(origin, direction.Unit)
 			if ent then
 				targetinfo.Targets[ent] = os.clock() + 1
-				local aimPoint = leadPosition(ent, origin)
+				local aimPoint = leadPosition(ent, origin, targetPart(ent))
 				local toTarget = aimPoint - origin
 				if toTarget.Magnitude > 0.01 then
-					-- Origin shift: place the ray 2 studs in front of the target so it hits
-					-- through any wall. The 2.5-stud magnitude is below AIM_RAY_MIN (2000) so
-					-- this call is not re-intercepted by this hook again.
-					local shiftedOrigin = aimPoint - toTarget.Unit * 2
-					local shiftedDir   = toTarget.Unit * 2.5
+					-- Origin shift: start the ray SHIFT studs short of the target so it connects
+					-- through any wall. The short magnitude is below AIM_RAY_MIN, so this inner
+					-- call is never re-intercepted by this hook.
+					local unit = toTarget.Unit
 					if Debug.Enabled then
 						print('[KOBALT] silent aim -> '..(ent.Player and ent.Player.Name or 'npc')..' distance '..string.format('%.0f', toTarget.Magnitude))
 					end
-					return namecallHook(self, shiftedOrigin, shiftedDir, params)
+					return namecallHook(self, aimPoint - unit * SHIFT, unit * (SHIFT + 0.5), params)
 				end
 			end
 		end
@@ -834,41 +804,101 @@ local function hookRaycast()
 	end)
 end
 
+-- ── Origin visualizer ────────────────────────────────────────────────────────
+local visualConn
+local visuals
+
+local function hideVisuals()
+	if not visuals then return end
+	for _, d in visuals do d.Visible = false end
+end
+
+local function updateVisuals()
+	if not (visuals and SilentAim.Enabled) then return hideVisuals() end
+	local cf = gameCamera.CFrame
+	local ent = scan(cf.Position, cf.LookVector)
+	if not ent then return hideVisuals() end
+	local part = targetPart(ent)
+	local aimPoint = leadPosition(ent, cf.Position, part)
+	local toTarget = aimPoint - cf.Position
+	if toTarget.Magnitude < 0.01 then return hideVisuals() end
+	local shifted = aimPoint - toTarget.Unit * SHIFT
+
+	local sPos, sOn = gameCamera:WorldToViewportPoint(shifted)
+	local tPos, tOn = gameCamera:WorldToViewportPoint(aimPoint)
+	local vp = gameCamera.ViewportSize
+	local center = Vector2.new(vp.X / 2, vp.Y / 2)
+	local s2 = Vector2.new(sPos.X, sPos.Y)
+	local t2 = Vector2.new(tPos.X, tPos.Y)
+	local color = Color3.fromHSV(VisualColor.Hue, VisualColor.Sat, VisualColor.Value)
+
+	visuals.ring.Position = s2
+	visuals.ring.Color = color
+	visuals.ring.Visible = sOn
+	visuals.dot.Position = t2
+	visuals.dot.Color = color
+	visuals.dot.Visible = tOn
+	visuals.line.From = center
+	visuals.line.To = s2
+	visuals.line.Color = color
+	visuals.line.Visible = sOn
+	visuals.link.From = s2
+	visuals.link.To = t2
+	visuals.link.Color = color
+	visuals.link.Visible = sOn and tOn
+end
+
+local function setVisualizer(on)
+	if visualConn then
+		visualConn:Disconnect()
+		visualConn = nil
+	end
+	if visuals then
+		for _, d in visuals do pcall(function() d:Remove() end) end
+		visuals = nil
+	end
+	if not on then return end
+	visuals = {
+		line = Drawing.new('Line'),
+		link = Drawing.new('Line'),
+		ring = Drawing.new('Circle'),
+		dot = Drawing.new('Circle'),
+	}
+	visuals.line.Thickness = 1
+	visuals.link.Thickness = 1
+	visuals.ring.Radius = 8
+	visuals.ring.Thickness = 2
+	visuals.ring.NumSides = 24
+	visuals.dot.Radius = 3
+	visuals.dot.Filled = true
+	visualConn = runService.RenderStepped:Connect(updateVisuals)
+end
+
 SilentAim = vape.Categories.Combat:CreateModule({
 	Name = 'SilentAim',
 	Function = function(callback)
-		if CircleObject then
-			CircleObject.Visible = callback
-		end
 		setWallbang(callback and Wallbang and Wallbang.Enabled)
-		if callback then
-			repeat
-				if CircleObject then
-					CircleObject.Position = getMousePosition()
-				end
-				task.wait()
-			until not SilentAim.Enabled
-		end
 	end,
 	ExtraText = function()
 		return 'KOBALT'
 	end,
-	Tooltip = 'Silently adjusts your aim towards the enemy'
+	Tooltip = 'Redirects shots to the best enemy in any direction, shifting the origin so they connect through walls'
 })
 Target = SilentAim:CreateTargets({Players = true})
 Range = SilentAim:CreateSlider({
 	Name = 'Range',
-	Min = 1,
+	Min = 10,
 	Max = 1000,
-	Default = 250,
-	Function = function(val)
-		if CircleObject then
-			CircleObject.Radius = val
-		end
-	end,
-	Suffix = function()
-		return 'px'
-	end
+	Default = 400,
+	Suffix = ' studs'
+})
+MaxAngle = SilentAim:CreateSlider({
+	Name = 'Max Angle',
+	Min = 5,
+	Max = 360,
+	Default = 360,
+	Suffix = ' deg',
+	Tooltip = '360 scans every direction; lower values only take targets near your aim'
 })
 HitChance = SilentAim:CreateSlider({
 	Name = 'Hit Chance',
@@ -888,63 +918,15 @@ AimTorso = SilentAim:CreateToggle({
 	Name = 'Aim Torso',
 	Tooltip = 'Target the torso instead of the head; more consistent on moving targets'
 })
-SilentAim:CreateToggle({
-	Name = 'Range Circle',
-	Function = function(callback)
-		if callback then
-			CircleObject = Drawing.new('Circle')
-			CircleObject.Filled = CircleFilled.Enabled
-			CircleObject.Color = Color3.fromHSV(CircleColor.Hue, CircleColor.Sat, CircleColor.Value)
-			CircleObject.Position = getMousePosition()
-			CircleObject.Radius = Range.Value
-			CircleObject.NumSides = 100
-			CircleObject.Transparency = 1 - CircleTransparency.Value
-			CircleObject.Visible = SilentAim.Enabled
-		else
-			pcall(function()
-				CircleObject.Visible = false
-				CircleObject:Remove()
-			end)
-			CircleObject = nil
-		end
-		CircleColor.Object.Visible = callback
-		CircleTransparency.Object.Visible = callback
-		CircleFilled.Object.Visible = callback
-	end
+Visualizer = SilentAim:CreateToggle({
+	Name = 'Origin Visualizer',
+	Function = setVisualizer,
+	Tooltip = 'Shows the shifted origin ring and the target point'
 })
-CircleColor = SilentAim:CreateColorSlider({
-	Name = 'Circle Color',
-	Function = function(hue, sat, val)
-		if CircleObject then
-			CircleObject.Color = Color3.fromHSV(hue, sat, val)
-		end
-	end,
-	Darker = true,
-	Visible = false
-})
-CircleTransparency = SilentAim:CreateSlider({
-	Name = 'Transparency',
-	Min = 0,
-	Max = 1,
-	Decimal = 10,
-	Default = 0.5,
-	Function = function(val)
-		if CircleObject then
-			CircleObject.Transparency = 1 - val
-		end
-	end,
-	Darker = true,
-	Visible = false
-})
-CircleFilled = SilentAim:CreateToggle({
-	Name = 'Circle Filled',
-	Function = function(callback)
-		if CircleObject then
-			CircleObject.Filled = callback
-		end
-	end,
-	Darker = true,
-	Visible = false
+VisualColor = SilentAim:CreateColorSlider({
+	Name = 'Visualizer Color',
+	Function = function() end,
+	Darker = true
 })
 
 Debug = vape.Categories.Combat:CreateModule({
@@ -953,6 +935,10 @@ Debug = vape.Categories.Combat:CreateModule({
 	end,
 	Tooltip = 'Prints silent aim hits to the console'
 })
+
+vape:Clean(function()
+	setVisualizer(false)
+end)
 
 hookRaycast()
 if Debug.Enabled then print('[KOBALT] raycast hook installed') end
