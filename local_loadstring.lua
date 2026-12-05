@@ -833,6 +833,15 @@ local function hideVisuals()
 	for _, d in visuals do d.Visible = false end
 end
 
+-- Computed from the camera frame instead of the second return of WorldToViewportPoint, which
+-- can come back nil on some executors and makes Drawing.Visible throw every frame.
+local function onScreen(pos2, worldPos, cf)
+	local vp = gameCamera.ViewportSize
+	return (worldPos - cf.Position):Dot(cf.LookVector) > 0
+		and pos2.X >= 0 and pos2.X <= vp.X
+		and pos2.Y >= 0 and pos2.Y <= vp.Y
+end
+
 local function updateVisuals()
 	if not (alive() and visuals and SilentAim.Enabled and OriginShift.Enabled) then return hideVisuals() end
 	local cf = gameCamera.CFrame
@@ -844,8 +853,10 @@ local function updateVisuals()
 	if toTarget.Magnitude < 0.01 then return hideVisuals() end
 	local shifted = aimPoint - toTarget.Unit * SHIFT
 
-	local sPos, sOn = gameCamera:WorldToViewportPoint(shifted)
-	local tPos, tOn = gameCamera:WorldToViewportPoint(aimPoint)
+	local sPos = gameCamera:WorldToViewportPoint(shifted)
+	local tPos = gameCamera:WorldToViewportPoint(aimPoint)
+	local sOn = onScreen(sPos, shifted, cf)
+	local tOn = onScreen(tPos, aimPoint, cf)
 	local vp = gameCamera.ViewportSize
 	local center = Vector2.new(vp.X / 2, vp.Y / 2)
 	local s2 = Vector2.new(sPos.X, sPos.Y)
@@ -945,7 +956,7 @@ Range = SilentAim:CreateSlider({
 	Name = 'Range',
 	Min = 10,
 	Max = 1000,
-	Default = 400,
+	Default = 85,
 	Suffix = ' studs'
 })
 MaxAngle = SilentAim:CreateSlider({
@@ -960,11 +971,12 @@ HitChance = SilentAim:CreateSlider({
 	Name = 'Hit Chance',
 	Min = 0,
 	Max = 100,
-	Default = 85,
+	Default = 100,
 	Suffix = '%'
 })
 Wallbang = SilentAim:CreateToggle({
 	Name = 'Wallbang',
+	Default = true,
 	Function = function(callback)
 		setWallbang(SilentAim.Enabled and callback)
 	end,
@@ -991,6 +1003,7 @@ VisualColor = SilentAim:CreateColorSlider({
 })
 FovCircle = SilentAim:CreateToggle({
 	Name = 'FOV Circle',
+	Default = true,
 	Function = setFov,
 	Tooltip = 'Draws the Max Angle cone around the crosshair'
 })
@@ -2397,7 +2410,7 @@ IndicatorThickness = SpreadIndicator:CreateSlider({
 })
 ShowWhenADS = SpreadIndicator:CreateToggle({
 	Name = 'Show When ADS',
-	Default = false,
+	Default = true,
 	Tooltip = 'Show the circle while aiming down sights'
 })
 end
