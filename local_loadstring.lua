@@ -643,6 +643,7 @@ local MaxAngle
 local HitChance
 local Wallbang
 local AimTorso
+local OriginShift
 local Visualizer
 local VisualColor
 local Debug
@@ -796,7 +797,10 @@ local function hookRaycast()
 					if Debug.Enabled then
 						print('[KOBALT] silent aim -> '..(ent.Player and ent.Player.Name or 'npc')..' distance '..string.format('%.0f', toTarget.Magnitude))
 					end
-					return namecallHook(self, aimPoint - unit * SHIFT, unit * (SHIFT + 0.5), params)
+					if OriginShift.Enabled then
+						return namecallHook(self, aimPoint - unit * SHIFT, unit * (SHIFT + 0.5), params)
+					end
+					return namecallHook(self, origin, unit * direction.Magnitude, params)
 				end
 			end
 		end
@@ -814,7 +818,7 @@ local function hideVisuals()
 end
 
 local function updateVisuals()
-	if not (visuals and SilentAim.Enabled) then return hideVisuals() end
+	if not (visuals and SilentAim.Enabled and OriginShift.Enabled) then return hideVisuals() end
 	local cf = gameCamera.CFrame
 	local ent = scan(cf.Position, cf.LookVector)
 	if not ent then return hideVisuals() end
@@ -917,6 +921,11 @@ Wallbang = SilentAim:CreateToggle({
 AimTorso = SilentAim:CreateToggle({
 	Name = 'Aim Torso',
 	Tooltip = 'Target the torso instead of the head; more consistent on moving targets'
+})
+OriginShift = SilentAim:CreateToggle({
+	Name = 'Origin Shift',
+	Default = true,
+	Tooltip = 'Starts each shot just short of the target so it connects through walls'
 })
 Visualizer = SilentAim:CreateToggle({
 	Name = 'Origin Visualizer',
