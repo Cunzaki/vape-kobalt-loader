@@ -1190,10 +1190,34 @@ end
 local shiftParams = RaycastParams.new()
 shiftParams.FilterType = Enum.RaycastFilterType.Exclude
 
+-- Judged the way the server's bullet walk judges it: parts the game's own passThrough accepts
+-- (glass, non-colliding props) do not stop a bullet, so they must not count as cover here either.
+-- Otherwise an origin gets rejected for a wall the server would shoot straight through, and a
+-- "clear" one can still be blocked by the real thing, which is what made the shift inconsistent.
 local function segmentClear(from, to)
 	local offset = to - from
 	if offset.Magnitude < 0.05 then return true end
-	return workspace:Raycast(from, offset, shiftParams) == nil
+	local store = shared.__kobaltPassThrough
+	local pass = store and store.original
+	local ignore = shiftParams.FilterDescendantsInstances
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	for _ = 1, 8 do
+		params.FilterDescendantsInstances = ignore
+		local hit = workspace:Raycast(from, to - from, params)
+		if not hit then return true end
+		local ok, passes = false, false
+		if pass then ok, passes = pcall(pass, hit.Instance) end
+		if not (ok and passes) then return false end
+		ignore[#ignore + 1] = hit.Instance
+	end
+	return false
+end
+
+local function shotBlocked(origin, part)
+	local char = lplr.Character
+	shiftParams.FilterDescendantsInstances = {char, part.Parent, workspace.CurrentCamera, workspace:FindFirstChild('__vapeTracers')}
+	return not segmentClear(origin, part.Position)
 end
 
 local function findShiftOrigin(part)
@@ -1265,7 +1289,11 @@ local function installWeaponHooks()
 		local target = shot.point
 		local shiftedFrom
 
-		if OriginShift.Enabled and typeof(target) == 'Vector3' and shot.part.Parent then
+		-- Only a blocked shot needs a new origin. Moving an already clear one just hands the server a
+		-- position that differs from where the client really fired for nothing. Wallbang uses the
+		-- same shift, since the server's own walk stops at the wall the client's no longer does.
+		if (OriginShift.Enabled or Wallbang.Enabled) and typeof(target) == 'Vector3' and shot.part.Parent
+			and shotBlocked(origin, shot.part) then
 			local found, moved = findShiftOrigin(shot.part)
 			if found then
 				origin = found
@@ -1284,14 +1312,13 @@ local function installWeaponHooks()
 		-- so without this a shift that landed looks exactly like a miss. BulletTracers reads the
 		-- hint at the tracer call that follows this send in fireOne.
 		if typeof(target) == 'Vector3' and (shiftedFrom or ForceHit.Enabled or Wallbang.Enabled) then
-			kobalt.tracerHint = {to = target, at = os.clock()}
-		end
-		if shiftedFrom and ShiftTracer.Enabled then
-			local spawn = kobalt.spawnTracer
-			if spawn then
-				local from, to = shiftedFrom, target
-				task.defer(spawn, from, to, Color3.fromRGB(255, 150, 40), 0.06, 0.18, 0.8)
-			end
+			-- One tracer per shot: the shifted segment replaces the normal one instead of adding to it.
+			kobalt.tracerHint = {
+				to = target,
+				from = shiftedFrom,
+				orange = shiftedFrom ~= nil and ShiftTracer.Enabled,
+				at = os.clock()
+			}
 		end
 
 		if ForceHit.Enabled and shot.part.Parent then
@@ -1960,6 +1987,7 @@ pcall(function()
 	fx = require(game:GetService('ReplicatedStorage').RELOCATED_MODULES.Systems.Gameplay.WeaponSystem.SystemPackage.BallisticsFx)
 end)
 
+local lastDraw = 0
 local traceParams = RaycastParams.new()
 traceParams.FilterType = Enum.RaycastFilterType.Exclude
 
@@ -2006,7 +2034,7 @@ MissTracers = BulletTracers:CreateToggle({
 	Tooltip = 'Show a faint tracer when the shot hits nothing'
 })
 
-local function drawShot(origin, direction, endPos)
+local function drawShot(origin, direction, endPos, orange)
 	if typeof(origin) ~= 'Vector3' or typeof(direction) ~= 'Vector3' then return end
 	if direction.Magnitude < 0.0001 then return end
 
@@ -2018,7 +2046,11 @@ local function drawShot(origin, direction, endPos)
 	-- SilentAim knows where the hit claim lands (force hit, wallbang, origin shift), which a
 	-- raycast from the muzzle cannot see past the first wall.
 	if endPos then
-		spawnTracer(origin, endPos, Color3.fromHSV(h or 0.6, s or 1, v or 1), cw, gw, ft)
+		if orange then
+			spawnTracer(origin, endPos, Color3.fromRGB(255, 150, 40), 0.06, 0.18, 0.8)
+		else
+			spawnTracer(origin, endPos, Color3.fromHSV(h or 0.6, s or 1, v or 1), cw, gw, ft)
+		end
 		return
 	end
 
@@ -2044,9 +2076,12 @@ if fx then
 	fx.tracer = function(origin, direction, ...)
 		-- One hint per shot; fireOne calls tracer up to twice (pellets), both share it.
 		local hint = kobalt.tracerHint
-		local endPos = hint and os.clock() - hint.at < 0.25 and hint.to or nil
-		if alive() and BulletTracers.Enabled then
-			task.spawn(drawShot, origin, direction, endPos)
+		hint = hint and os.clock() - hint.at < 0.25 and hint or nil
+		local now = os.clock()
+		-- fireOne calls this once per pellet from the same muzzle in the same instant; draw one.
+		if alive() and BulletTracers.Enabled and now - lastDraw > 0.05 then
+			lastDraw = now
+			task.spawn(drawShot, hint and hint.from or origin, direction, hint and hint.to, hint and hint.orange)
 		end
 		return store.original(origin, direction, ...)
 	end
