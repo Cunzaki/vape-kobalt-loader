@@ -409,6 +409,31 @@ do
 		end
 	end
 
+	-- hookfunction on FireServer does not see `remote:FireServer(...)` on every executor: on
+	-- Potassium a namecall goes straight past it, and that is how the game sends WeaponFire, so no
+	-- filter ever ran (no origin shift, no force hit). A __namecall hook catches that form. After
+	-- filtering it sends through the unhooked FireServer, so an executor where both hooks fire
+	-- does not filter the same send twice.
+	if not shared.__kobaltNamecallHook and hookmetamethod and getnamecallmethod then
+		local oldNamecall
+		local ok = pcall(function()
+			oldNamecall = hookmetamethod(game, '__namecall', (newcclosure or function(f) return f end)(function(self, ...)
+				if getnamecallmethod() == 'FireServer' then
+					local active = shared.__kobaltRemoteFilters
+					local filter = active and active[self]
+					if filter then
+						local allowed, verdict = pcall(filter, self, ...)
+						if allowed and verdict == false then return end
+						local hook = shared.__kobaltRemoteHook
+						if hook and hook.real then return hook.real(self, ...) end
+					end
+				end
+				return oldNamecall(self, ...)
+			end))
+		end)
+		if ok and oldNamecall then shared.__kobaltNamecallHook = true end
+	end
+
 	kobalt.fireServer = store and function(remote, ...)
 		return store.real(remote, ...)
 	end or function(remote, ...)
