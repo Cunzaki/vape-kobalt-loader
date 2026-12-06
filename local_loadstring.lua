@@ -1055,6 +1055,9 @@ end
 -- Set by aimSolve, read by the WeaponFire / WeaponHit hooks further down. One shot's worth.
 local pendingShot
 
+-- The per-frame pick from liveScan, so a shot fires at what the marker shows.
+local livePick
+
 -- Called from base.lua at the shot's first ballistics call, with the camera direction the weapon
 -- is about to fire along. Returning nil leaves the shot exactly as the game built it.
 local function aimSolve(camDir)
@@ -1070,7 +1073,13 @@ local function aimSolve(camDir)
 
 	-- Selection is judged against the cursor; the shot still leaves along the direction the game
 	-- built, which is what the solver replaces below.
-	local pick = pickTarget(origin, aimReference(camera, unit))
+	-- Fire at the target the marker is showing. Re-picking here with the shot's elevated direction
+	-- could choose someone else, which is why the shot and the marker used to disagree.
+	local pick = livePick
+	if not (pick and os.clock() - pick.at < 0.15 and pick.part.Parent and pick.entity.Alive ~= false
+		and eligible(pick.entity)) then
+		pick = pickTarget(origin, aimReference(camera, unit))
+	end
 	if not pick then return nil end
 
 	local stats = weaponStats()
@@ -1148,6 +1157,61 @@ local function flightTime(stats, distance)
 	return distance / v0
 end
 
+-- ── Origin scan ──────────────────────────────────────────────────────────────
+-- Searches points within Shift Distance of your HumanoidRootPart for one with an unbroken line
+-- HRP -> point -> target, so the claimed origin is somewhere you could physically have fired
+-- from. Points nearer the target are tried first. Returns nil when nothing in range is clear.
+
+local shiftParams = RaycastParams.new()
+shiftParams.FilterType = Enum.RaycastFilterType.Exclude
+
+local function segmentClear(from, to)
+	local offset = to - from
+	if offset.Magnitude < 0.05 then return true end
+	return workspace:Raycast(from, offset, shiftParams) == nil
+end
+
+local function findShiftOrigin(part)
+	local char = lplr.Character
+	local root = char and char:FindFirstChild('HumanoidRootPart')
+	if not root then return nil end
+	local tracers = workspace:FindFirstChild('__vapeTracers')
+	shiftParams.FilterDescendantsInstances = {char, part.Parent, workspace.CurrentCamera, tracers}
+
+	local base = root.Position
+	local target = part.Position
+	local toTarget = target - base
+	if toTarget.Magnitude < 0.5 then return nil end
+	local forward = toTarget.Unit
+	local right = forward:Cross(Vector3.yAxis)
+	right = right.Magnitude > 0.01 and right.Unit or Vector3.xAxis
+	local up = right:Cross(forward).Unit
+
+	local radius = math.min(ShiftDistance.Value, toTarget.Magnitude - 0.5)
+	local points = {}
+	for _, scale in {1, 0.66, 0.33} do
+		local r = radius * scale
+		points[#points + 1] = base + forward * r
+		for step = 0, 7 do
+			local a = step * math.pi / 4
+			local side = (right * math.cos(a) + up * math.sin(a)) * r
+			points[#points + 1] = base + forward * (r * 0.5) + side * 0.87
+			points[#points + 1] = base + side
+		end
+	end
+	points[#points + 1] = base
+	table.sort(points, function(a, b)
+		return (a - target).Magnitude < (b - target).Magnitude
+	end)
+
+	for _, point in points do
+		if segmentClear(base, point) and segmentClear(point, target) then
+			return point, (point - base).Magnitude
+		end
+	end
+	return nil
+end
+
 local function installWeaponHooks()
 	if not net or not kobalt.remoteFilters then return end
 
@@ -1176,15 +1240,18 @@ local function installWeaponHooks()
 		local target = shot.point
 		local shiftedFrom
 
-		if OriginShift.Enabled and typeof(target) == 'Vector3' then
-			local toTarget = target - origin
-			if toTarget.Magnitude > ShiftDistance.Value then
-				origin = target - toTarget.Unit * ShiftDistance.Value
+		if OriginShift.Enabled and typeof(target) == 'Vector3' and shot.part.Parent then
+			local found, moved = findShiftOrigin(shot.part)
+			if found then
+				origin = found
 				payload.origin = origin
-				payload.dir = (target - origin).Unit
-				lastShift.at, lastShift.distance = os.clock(), (target - origin).Magnitude
+				-- Re-solve from the new origin so lead and drop still land on the target.
+				local dir = solveDirection(origin, shot.part, shot.entity, shot.stats)
+				payload.dir = dir or (target - origin).Unit
+				lastShift.at, lastShift.distance = os.clock(), moved
 				shiftedFrom = origin
 			end
+			-- Nothing clear within range: the shot keeps its real origin and Wallbang handles it.
 		end
 
 		-- The rewrite above only changes what the server is told. The client still draws its
@@ -1395,6 +1462,7 @@ end
 -- status line show the lock before the trigger is pulled instead of only after a shot.
 local function liveScan(camera)
 	if not SilentAim.Enabled then
+		livePick = nil
 		lockedTarget, currentTarget, currentPoint, currentDist = nil, nil, nil, nil
 		return
 	end
@@ -1402,9 +1470,12 @@ local function liveScan(camera)
 	local origin = shotOrigin(cf.Position, cf.LookVector)
 	local pick = pickTarget(origin, aimReference(camera, cf.LookVector))
 	if not pick then
+		livePick = nil
 		currentTarget, currentPoint, currentDist = nil, nil, nil
 		return
 	end
+	pick.at = os.clock()
+	livePick = pick
 	local _, point = solveDirection(origin, pick.part, pick.entity, weaponStats())
 	currentTarget, currentPoint, currentDist = pick.entity, point or pick.part.Position, pick.dist
 end
@@ -1654,7 +1725,7 @@ ForceHit = SilentAim:CreateToggle({
 })
 OriginShift = SilentAim:CreateToggle({
 	Name = 'Origin Shift',
-	Tooltip = 'Claims the shot started next to the target, so the server\'s own check has no wall in the way. Riskier: the origin is client-authored but unverified here'
+	Tooltip = 'Fires from the best point within Shift Distance of you that has no wall between you and the target. Falls back to Wallbang when none is clear'
 })
 ShiftDistance = SilentAim:CreateSlider({
 	Name = 'Shift Distance',
@@ -1664,7 +1735,7 @@ ShiftDistance = SilentAim:CreateSlider({
 	Decimal = 10,
 	Suffix = ' studs',
 	Darker = true,
-	Tooltip = 'How far short of the target the claimed origin sits'
+	Tooltip = 'How far from your HumanoidRootPart to search for an origin with a clear line to the target'
 })
 ShiftTracer = SilentAim:CreateToggle({
 	Name = 'Shift Tracer',
