@@ -796,7 +796,7 @@ local ballistics = kobalt.ballistics
 
 local FALLBACK_SPEED = 2222
 local SilentAim, Target, Range, MaxAngle, HitChance, Wallbang, AimPart, VisibleOnly
-local Priority, Sticky, ForceHit, OriginShift, ShiftDistance
+local Priority, Sticky, ForceHit, OriginShift, ShiftDistance, ShiftTracer
 local FovCircle, FovColor, FollowMouse, StatusText, Marker, MarkerColor, Snapline, Debug
 
 local currentTarget, currentPoint, currentDist
@@ -947,15 +947,17 @@ local function pickTarget(origin, aimDir)
 		if option.entity == lockedTarget then held = option end
 	end
 
+	-- The hold window only refreshes while the locked target is still the natural pick. This runs
+	-- every frame now, so refreshing it unconditionally would hold a target forever.
 	local now = os.clock()
-	if held and Sticky.Value > 0 and now < lockedUntil then
+	if best.entity == lockedTarget then
+		lockedUntil = now + Sticky.Value
+	elseif held and now < lockedUntil then
 		best = held
-	end
-
-	if best.entity ~= lockedTarget then
+	else
 		lockedTarget = best.entity
+		lockedUntil = now + Sticky.Value
 	end
-	lockedUntil = now + Sticky.Value
 	return best
 end
 
@@ -1164,6 +1166,7 @@ local function installWeaponHooks()
 	kobalt.remoteFilters[fireRemote] = function(_, payload)
 		local shot = pendingShot
 		pendingShot = nil
+		kobalt.tracerHint = nil
 
 		if not (SilentAim.Enabled and shot and type(payload) == 'table') then return end
 		-- A solve whose shot never reached the remote; do not attach it to someone else's.
@@ -1171,6 +1174,7 @@ local function installWeaponHooks()
 
 		local origin = typeof(payload.origin) == 'Vector3' and payload.origin or shot.origin
 		local target = shot.point
+		local shiftedFrom
 
 		if OriginShift.Enabled and typeof(target) == 'Vector3' then
 			local toTarget = target - origin
@@ -1179,6 +1183,22 @@ local function installWeaponHooks()
 				payload.origin = origin
 				payload.dir = (target - origin).Unit
 				lastShift.at, lastShift.distance = os.clock(), (target - origin).Magnitude
+				shiftedFrom = origin
+			end
+		end
+
+		-- The rewrite above only changes what the server is told. The client still draws its
+		-- tracer from the real muzzle along the unshifted path, which stops at the first wall,
+		-- so without this a shift that landed looks exactly like a miss. BulletTracers reads the
+		-- hint at the tracer call that follows this send in fireOne.
+		if typeof(target) == 'Vector3' and (shiftedFrom or ForceHit.Enabled or Wallbang.Enabled) then
+			kobalt.tracerHint = {to = target, at = os.clock()}
+		end
+		if shiftedFrom and ShiftTracer.Enabled then
+			local spawn = kobalt.spawnTracer
+			if spawn then
+				local from, to = shiftedFrom, target
+				task.defer(spawn, from, to, Color3.fromRGB(255, 150, 40), 0.06, 0.18, 0.8)
 			end
 		end
 
@@ -1371,6 +1391,24 @@ local function drawBrackets(box, colour)
 	end
 end
 
+-- The same pick a shot would make right now, solved the same way, so the marker, snapline and
+-- status line show the lock before the trigger is pulled instead of only after a shot.
+local function liveScan(camera)
+	if not SilentAim.Enabled then
+		lockedTarget, currentTarget, currentPoint, currentDist = nil, nil, nil, nil
+		return
+	end
+	local cf = camera.CFrame
+	local origin = shotOrigin(cf.Position, cf.LookVector)
+	local pick = pickTarget(origin, aimReference(camera, cf.LookVector))
+	if not pick then
+		currentTarget, currentPoint, currentDist = nil, nil, nil
+		return
+	end
+	local _, point = solveDirection(origin, pick.part, pick.entity, weaponStats())
+	currentTarget, currentPoint, currentDist = pick.entity, point or pick.part.Position, pick.dist
+end
+
 local function redraw()
 	if not alive() then return removeDrawings() end
 	if not optionsReady then return end
@@ -1380,6 +1418,8 @@ local function redraw()
 	local centre = Vector2.new(viewport.X / 2, viewport.Y / 2)
 	local aim = aimScreenPoint(camera)
 	local radius = 0
+
+	liveScan(camera)
 
 	if fovCircle then
 		-- A cone at or past 180 degrees covers the whole screen, so there is no circle to draw.
@@ -1626,6 +1666,13 @@ ShiftDistance = SilentAim:CreateSlider({
 	Darker = true,
 	Tooltip = 'How far short of the target the claimed origin sits'
 })
+ShiftTracer = SilentAim:CreateToggle({
+	Name = 'Shift Tracer',
+	Default = true,
+	Function = function() end,
+	Darker = true,
+	Tooltip = 'Draws the shifted segment in orange each time a shot\'s origin is rewritten'
+})
 FovCircle = SilentAim:CreateToggle({
 	Name = 'FOV Circle',
 	Default = true,
@@ -1764,6 +1811,9 @@ end
 
 local MAX_TRACE = 3000
 
+-- SilentAim draws its origin-shift segment with this, whether or not this module is enabled.
+kobalt.spawnTracer = spawnTracer
+
 local BulletTracers, TracerColor, CoreWidth, GlowWidth, FadeTime, MissTracers
 
 local fx
@@ -1818,18 +1868,25 @@ MissTracers = BulletTracers:CreateToggle({
 	Tooltip = 'Show a faint tracer when the shot hits nothing'
 })
 
-local function drawShot(origin, direction)
+local function drawShot(origin, direction, endPos)
 	if typeof(origin) ~= 'Vector3' or typeof(direction) ~= 'Vector3' then return end
 	if direction.Magnitude < 0.0001 then return end
-
-	local char = lplr.Character
-	traceParams.FilterDescendantsInstances = {char, tracerFolder, workspace.CurrentCamera}
-	local hit = workspace:Raycast(origin, direction.Unit * MAX_TRACE, traceParams)
 
 	local h, s, v = TracerColor.Hue, TracerColor.Sat, TracerColor.Value
 	local cw = (CoreWidth.Value or 3) / 100
 	local gw = (GlowWidth.Value or 8) / 100
 	local ft = (FadeTime.Value or 4) / 10
+
+	-- SilentAim knows where the hit claim lands (force hit, wallbang, origin shift), which a
+	-- raycast from the muzzle cannot see past the first wall.
+	if endPos then
+		spawnTracer(origin, endPos, Color3.fromHSV(h or 0.6, s or 1, v or 1), cw, gw, ft)
+		return
+	end
+
+	local char = lplr.Character
+	traceParams.FilterDescendantsInstances = {char, tracerFolder, workspace.CurrentCamera}
+	local hit = workspace:Raycast(origin, direction.Unit * MAX_TRACE, traceParams)
 
 	if hit then
 		spawnTracer(origin, hit.Position, Color3.fromHSV(h or 0.6, s or 1, v or 1), cw, gw, ft)
@@ -1847,8 +1904,11 @@ if fx then
 		shared.__kobaltTracerFx = store
 	end
 	fx.tracer = function(origin, direction, ...)
+		-- One hint per shot; fireOne calls tracer up to twice (pellets), both share it.
+		local hint = kobalt.tracerHint
+		local endPos = hint and os.clock() - hint.at < 0.25 and hint.to or nil
 		if alive() and BulletTracers.Enabled then
-			task.spawn(drawShot, origin, direction)
+			task.spawn(drawShot, origin, direction, endPos)
 		end
 		return store.original(origin, direction, ...)
 	end
@@ -3010,10 +3070,17 @@ end
 -- ===== Render/ViewmodelChanger.lua =====
 do
 -- Viewmodel changer: separate material, color, and transparency settings for the weapon
--- and arms. Applies on demand and watches CharacterAdded for respawn.
+-- and arms, in third person and first person alike.
 --
--- Weapon parts: char["Right Arm"]["RootPart"] Motor6D .Part1 and descendants
--- Arm parts:    char["Right Arm"] + char["Left Arm"] BasePart descendants
+-- Third person: char["Right Arm"]["RootPart"] Motor6D .Part1 (weapon), char arms.
+-- First person: ViewmodelClientService builds workspace.CurrentCamera.Viewmodel. The arms are
+-- the FPHands model inside it (ViewmodelArms.lua:143); everything else in it is the held item.
+-- It is rebuilt on every equip, so new parts are caught as they are added, not on a timer.
+--
+-- The game keeps writing to these parts: ADS swaps Transparency between 1 and 0.011, tints the
+-- sight Color, and setSkin rewrites sleeve TextureID and Color. A value saved once at first sight
+-- goes stale, so each part remembers what was last written; a property that no longer matches
+-- was changed by the game, and that becomes the new value to restore and to respect.
 
 local function getWeaponModel(char)
 	if not char then return nil end
@@ -3024,167 +3091,216 @@ local function getWeaponModel(char)
 	return root and root:IsA('Motor6D') and root.Part1
 end
 
--- First-person viewmodel: KOBALT parents it inside CurrentCamera.
-local function getViewmodelParts()
+local function getViewmodel()
 	local cam = workspace.CurrentCamera
-	if not cam then return {} end
-	local parts = {}
-	for _, desc in cam:GetDescendants() do
-		if desc:IsA('BasePart') then
-			parts[#parts + 1] = desc
+	return cam and cam:FindFirstChild('Viewmodel')
+end
+
+local function addParts(list, model)
+	if not model then return end
+	if model:IsA('BasePart') then list[#list + 1] = model end
+	for _, desc in model:GetDescendants() do
+		if desc:IsA('BasePart') then list[#list + 1] = desc end
+	end
+end
+
+local function weaponParts()
+	local list = {}
+	addParts(list, getWeaponModel(lplr.Character))
+	local vm = getViewmodel()
+	if vm then
+		for _, child in vm:GetChildren() do
+			if child.Name ~= 'FPHands' then addParts(list, child) end
 		end
 	end
-	return parts
+	return list
 end
 
-local function collectParts(model)
-	if not model then return {} end
-	local parts = {}
-	if model:IsA('BasePart') then parts[#parts+1] = model end
-	for _, desc in model:GetDescendants() do
-		if desc:IsA('BasePart') then parts[#parts+1] = desc end
-	end
-	return parts
-end
-
-local function getArmParts(char)
-	if not char then return {} end
-	local parts = {}
-	for _, name in {'Right Arm', 'Left Arm'} do
-		local arm = char:FindFirstChild(name)
-		if arm then
-			-- The arm itself is a BasePart in R6; descendants only gives accessories/attachments.
-			if arm:IsA('BasePart') then parts[#parts+1] = arm end
-			for _, desc in arm:GetDescendants() do
-				if desc:IsA('BasePart') then parts[#parts+1] = desc end
+local function armParts()
+	local list = {}
+	local char = lplr.Character
+	if char then
+		for _, name in {'Right Arm', 'Left Arm'} do
+			local arm = char:FindFirstChild(name)
+			if arm then
+				-- The arm is a BasePart in R6, but the weapon hangs off Right Arm's Motor6D and
+				-- is a separate model, so only the arm and its accessories belong here.
+				if arm:IsA('BasePart') then list[#list + 1] = arm end
+				for _, desc in arm:GetDescendants() do
+					if desc:IsA('BasePart') then list[#list + 1] = desc end
+				end
 			end
 		end
 	end
-	return parts
+	local vm = getViewmodel()
+	addParts(list, vm and vm:FindFirstChild('FPHands'))
+	return list
 end
 
-local originals = shared.__kobaltVmOriginals or setmetatable({}, {__mode = 'k'})
-shared.__kobaltVmOriginals = originals
+local state = shared.__kobaltVmState or setmetatable({}, {__mode = 'k'})
+shared.__kobaltVmState = state
 
-local function saveOriginals(parts)
-	for _, part in parts do
-		if not originals[part] then
-			originals[part] = {
-				Material = part.Material,
-				Color = part.Color,
-				Transparency = part.Transparency
-			}
+local PROPS = {'Material', 'Color', 'Transparency'}
+
+local function track(part)
+	local s = state[part]
+	if not s then
+		s = {orig = {Material = part.Material, Color = part.Color, Transparency = part.Transparency}}
+		if part:IsA('MeshPart') then s.orig.TextureID = part.TextureID end
+		state[part] = s
+	elseif s.wrote then
+		for _, prop in PROPS do
+			if part[prop] ~= s.wrote[prop] then s.orig[prop] = part[prop] end
 		end
+		if s.orig.TextureID ~= nil and part.TextureID ~= '' then s.orig.TextureID = part.TextureID end
+	end
+	return s
+end
+
+local function restorePart(part)
+	local s = state[part]
+	if not s then return end
+	state[part] = nil
+	if not part.Parent then return end
+	if s.wrote then
+		-- Leave anything the game changed since our last write alone.
+		for _, prop in PROPS do
+			if part[prop] == s.wrote[prop] then part[prop] = s.orig[prop] end
+		end
+	end
+	if s.orig.TextureID ~= nil and part.TextureID == '' then
+		pcall(function() part.TextureID = s.orig.TextureID end)
+	end
+	if s.appearance then
+		for _, sa in s.appearance do pcall(function() sa.Parent = part end) end
 	end
 end
 
-local function restoreParts(parts)
-	for _, part in parts do
-		local o = originals[part]
-		if o and part.Parent then
-			part.Material = o.Material
-			part.Color = o.Color
-			part.Transparency = o.Transparency
-		end
-	end
+local function restoreAll()
+	local parts = {}
+	for part in state do parts[#parts + 1] = part end
+	for _, part in parts do restorePart(part) end
 end
 
 local MATERIALS = {
-	Default     = nil,  -- restored on apply
-	ForceField  = Enum.Material.ForceField,
-	Neon        = Enum.Material.Neon,
-	Glass       = Enum.Material.Glass,
+	ForceField    = Enum.Material.ForceField,
+	Neon          = Enum.Material.Neon,
+	Glass         = Enum.Material.Glass,
 	SmoothPlastic = Enum.Material.SmoothPlastic,
 }
 
 -- Returns active material enum for a toggle group, or nil for Default.
 local function activeMaterial(group)
 	for name, mat in MATERIALS do
-		if name ~= 'Default' and group[name] and group[name].Enabled then
+		if group[name] and group[name].Enabled then
 			return mat
 		end
 	end
-	return nil  -- Default
+	return nil
 end
 
 local ViewmodelChanger
 local WepEnabled, WepFF, WepNeon, WepGlass, WepSmooth, WepColor, WepTransparency
 local ArmEnabled, ArmFF, ArmNeon, ArmGlass, ArmSmooth, ArmColor, ArmTransparency
-local VmEnabled, VmFF, VmNeon, VmGlass, VmSmooth, VmColor, VmTransparency
+local weaponGroup, armGroup
 
-local function applyGroup(parts, enabled, colorSlider, transSlider, materialGroup)
-	if not enabled.Enabled then
-		restoreParts(parts)
+local function paint(part, group)
+	local s = track(part)
+	local mat = activeMaterial(group.materials)
+	local slider = group.color
+	part.Material = mat or s.orig.Material
+	part.Color = Color3.fromHSV(slider.Hue, slider.Sat, slider.Value)
+	-- Parts the game is hiding right now (hitboxes, the ADS copy while hip-firing, hidden
+	-- sleeves) stay hidden, and translucent ones (scope lenses) never become more opaque.
+	if s.orig.Transparency < 0.99 then
+		part.Transparency = math.max(s.orig.Transparency, group.transparency.Value or 0)
+	else
+		part.Transparency = s.orig.Transparency
+	end
+	-- A texture or SurfaceAppearance draws over Color entirely, so the chosen color would never
+	-- show on KOBALT's meshes without lifting them while the changer is on.
+	if s.orig.TextureID ~= nil and part.TextureID ~= '' then
+		pcall(function() part.TextureID = '' end)
+	end
+	for _, child in part:GetChildren() do
+		if child:IsA('SurfaceAppearance') then
+			s.appearance = s.appearance or {}
+			table.insert(s.appearance, child)
+			pcall(function() child.Parent = nil end)
+		end
+	end
+	-- Read back rather than storing what was assigned: Color and Transparency are quantized on
+	-- write, and comparing against the unquantized value would look like a game change.
+	s.wrote = {Material = part.Material, Color = part.Color, Transparency = part.Transparency}
+end
+
+local function applyGroup(parts, group)
+	if not group.enabled.Enabled then
+		for _, part in parts do restorePart(part) end
 		return
 	end
-	saveOriginals(parts)
-	local mat = activeMaterial(materialGroup)
-	local color = colorSlider and Color3.fromHSV(colorSlider.Hue, colorSlider.Sat, colorSlider.Value)
-	local trans = transSlider and transSlider.Value or 0
 	for _, part in parts do
-		if part.Parent then
-			if mat then part.Material = mat end
-			if color then part.Color = color end
-			-- Parts that were already invisible (hitboxes, root) must stay hidden.
-			if originals[part] and originals[part].Transparency < 0.99 then
-				part.Transparency = trans
-			end
-		end
+		if part.Parent then paint(part, group) end
 	end
 end
 
 local function apply()
-	if not (ViewmodelChanger and ViewmodelChanger.Enabled) then return end
-	local char = lplr.Character
-	local wepModel = getWeaponModel(char)
-	local wepParts = collectParts(wepModel)
-	local armParts = getArmParts(char)
-	local vmParts  = getViewmodelParts()
-
-	applyGroup(wepParts, WepEnabled,
-		WepColor, WepTransparency,
-		{ForceField = WepFF, Neon = WepNeon, Glass = WepGlass, SmoothPlastic = WepSmooth})
-	applyGroup(armParts, ArmEnabled,
-		ArmColor, ArmTransparency,
-		{ForceField = ArmFF, Neon = ArmNeon, Glass = ArmGlass, SmoothPlastic = ArmSmooth})
-	applyGroup(vmParts, VmEnabled,
-		VmColor, VmTransparency,
-		{ForceField = VmFF, Neon = VmNeon, Glass = VmGlass, SmoothPlastic = VmSmooth})
+	if not (ViewmodelChanger and ViewmodelChanger.Enabled and weaponGroup and armGroup) then return end
+	applyGroup(weaponParts(), weaponGroup)
+	applyGroup(armParts(), armGroup)
 end
 
-local function onCharacter()
-	-- Wait one frame for the weapon to attach after respawn
-	task.wait(0.5)
-	apply()
+-- Which group a newly added part belongs to, or nil if it is neither weapon nor arm.
+local function groupFor(part)
+	local vm = getViewmodel()
+	if vm and part:IsDescendantOf(vm) then
+		local hands = vm:FindFirstChild('FPHands')
+		if hands and part:IsDescendantOf(hands) then return armGroup end
+		return weaponGroup
+	end
+	local wep = getWeaponModel(lplr.Character)
+	if wep and (part == wep or part:IsDescendantOf(wep)) then return weaponGroup end
+	return nil
 end
+
+local function onAdded(desc)
+	if not (ViewmodelChanger.Enabled and desc:IsA('BasePart')) then return end
+	-- Deferred so the game finishes building the part (skin, TextureID, transparency) first.
+	task.defer(function()
+		if not (alive() and ViewmodelChanger.Enabled and desc.Parent) then return end
+		local group = groupFor(desc)
+		if group and group.enabled.Enabled then paint(desc, group) end
+	end)
+end
+
+local loopToken = 0
 
 ViewmodelChanger = vape.Categories.Render:CreateModule({
 	Name = 'Viewmodel Changer',
 	Function = function(callback)
+		loopToken += 1
 		if not callback then
-			local char = lplr.Character
-			if char then
-				restoreParts(getArmParts(char))
-				local wep = getWeaponModel(char)
-				if wep then restoreParts(collectParts(wep)) end
-			end
-			restoreParts(getViewmodelParts())
+			restoreAll()
 			return
 		end
-		apply()
-		repeat
+		local token = loopToken
+		local cam = workspace.CurrentCamera
+		if cam then ViewmodelChanger:Clean(cam.DescendantAdded:Connect(onAdded)) end
+		if lplr.Character then ViewmodelChanger:Clean(lplr.Character.DescendantAdded:Connect(onAdded)) end
+		ViewmodelChanger:Clean(lplr.CharacterAdded:Connect(function(char)
+			ViewmodelChanger:Clean(char.DescendantAdded:Connect(onAdded))
 			task.wait(0.5)
 			apply()
-		until not ViewmodelChanger.Enabled or not alive()
-		if not alive() then
-			local char = lplr.Character
-			restoreParts(getArmParts(char))
-			restoreParts(collectParts(getWeaponModel(char)))
-			restoreParts(getViewmodelParts())
-		end
+		end))
+		-- The game rewrites Transparency and Color on ADS transitions, so re-assert often.
+		repeat
+			apply()
+			task.wait(0.15)
+		until token ~= loopToken or not alive()
+		if not alive() then restoreAll() end
 	end,
 	ExtraText = function() return 'KOBALT' end,
-	Tooltip = 'Change weapon and arm material, color, and transparency separately'
+	Tooltip = 'Change weapon and arm material, color, and transparency in first and third person'
 })
 
 -- ── Weapon group ────────────────────────────────────────────────────────────
@@ -3221,25 +3337,20 @@ ArmTransparency = ViewmodelChanger:CreateSlider({
 	Function = apply, Darker = true
 })
 
--- ── Viewmodel group (first-person weapon + arms in CurrentCamera) ─────────────
-VmEnabled = ViewmodelChanger:CreateToggle({Name = 'Viewmodel', Function = apply, Tooltip = 'First-person weapon and arm parts inside the camera'})
-VmFF     = ViewmodelChanger:CreateToggle({Name = 'VM ForceField', Function = apply, Darker = true})
-VmNeon   = ViewmodelChanger:CreateToggle({Name = 'VM Neon', Function = apply, Darker = true})
-VmGlass  = ViewmodelChanger:CreateToggle({Name = 'VM Glass', Function = apply, Darker = true})
-VmSmooth = ViewmodelChanger:CreateToggle({Name = 'VM SmoothPlastic', Function = apply, Darker = true})
-VmColor  = ViewmodelChanger:CreateColorSlider({
-	Name = 'VM Color',
-	Function = function() apply() end,
-	Darker = true
-})
-VmTransparency = ViewmodelChanger:CreateSlider({
-	Name = 'VM Transparency',
-	Min = 0, Max = 1, Decimal = 10, Default = 0,
-	Function = apply, Darker = true
-})
+weaponGroup = {
+	enabled = WepEnabled, color = WepColor, transparency = WepTransparency,
+	materials = {ForceField = WepFF, Neon = WepNeon, Glass = WepGlass, SmoothPlastic = WepSmooth}
+}
+armGroup = {
+	enabled = ArmEnabled, color = ArmColor, transparency = ArmTransparency,
+	materials = {ForceField = ArmFF, Neon = ArmNeon, Glass = ArmGlass, SmoothPlastic = ArmSmooth}
+}
 
--- Re-apply on respawn (new weapon model and character parts are fresh instances)
-vape:Clean(lplr.CharacterAdded:Connect(onCharacter))
+vape:Clean(restoreAll)
+
+-- Options built while the module was already on (profile load) need one pass now that the
+-- groups exist.
+apply()
 end
 
 -- ===== Render/SpreadIndicator.lua =====
