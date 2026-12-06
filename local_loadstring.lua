@@ -821,7 +821,7 @@ local ballistics = kobalt.ballistics
 
 local FALLBACK_SPEED = 2222
 local SilentAim, Target, Range, MaxAngle, HitChance, Wallbang, AimPart, VisibleOnly
-local Priority, Sticky, ForceHit, OriginShift, ShiftDistance, ShiftTracer
+local Priority, Sticky, ForceHit, OriginShift, ShiftDistance, ShiftOrder, ShiftTracer
 local FovCircle, FovColor, FollowMouse, StatusText, Marker, MarkerColor, Snapline, Debug
 
 local currentTarget, currentPoint, currentDist
@@ -881,7 +881,70 @@ local function isEnemy(ent)
 	return theirTeam ~= myTeam
 end
 
-local function aimPart(ent)
+local function weaponStats()
+	if not weaponService then return nil end
+	local ok, stats = pcall(weaponService.getStats)
+	return ok and type(stats) == 'table' and stats or nil
+end
+
+local visionParams = RaycastParams.new()
+visionParams.FilterType = Enum.RaycastFilterType.Exclude
+
+-- `point` is where on the part to look; the part's own position when omitted.
+local function canSee(origin, part, point)
+	local char = lplr.Character
+	visionParams.FilterDescendantsInstances = {char, part.Parent, workspace.CurrentCamera}
+	local offset = (point or part.Position) - origin
+	if offset.Magnitude < 0.01 then return true end
+	return workspace:Raycast(origin, offset, visionParams) == nil
+end
+
+-- ── Hitbox Expander ──────────────────────────────────────────────────────────
+-- The universal HitBoxes module inflates the client-side Size of an entity's Head or RootPart.
+-- The server judges claims against the real part, so everything here that picks or sends a point
+-- on a body works from the size with the inflation taken back out. Only Head matters for bullets:
+-- Hitbox.passThrough lets shots through a HumanoidRootPart, so an expanded RootPart catches nothing.
+
+local function expandedBy(ent, part)
+	local mod = vape.Modules.HitBoxes
+	if not (mod and mod.Enabled and mod.Options) then return 0 end
+	local amount, which = mod.Options['Expand amount'], mod.Options['Part']
+	amount = amount and amount.Value or 0
+	if amount <= 0 or not which then return 0 end
+	if (which.Value == 'Head' and part == ent.Head) or (which.Value == 'RootPart' and part == ent.RootPart) then
+		return amount
+	end
+	return 0
+end
+
+local function trueSize(ent, part)
+	local size, grown = part.Size, expandedBy(ent, part)
+	if grown <= 0 then return size end
+	return Vector3.new(math.max(size.X - grown, 0.1), math.max(size.Y - grown, 0.1), math.max(size.Z - grown, 0.1))
+end
+
+local function clampToTrueBox(ent, part, world)
+	local half = trueSize(ent, part) * 0.5
+	local local_ = part.CFrame:PointToObjectSpace(world)
+	return part.CFrame * Vector3.new(
+		math.clamp(local_.X, -half.X, half.X),
+		math.clamp(local_.Y, -half.Y, half.Y),
+		math.clamp(local_.Z, -half.Z, half.Z)
+	)
+end
+
+-- ── Aim point ────────────────────────────────────────────────────────────────
+-- A point is a body part plus a fraction of its real half-height (the same normalised Y the
+-- game's Hitbox.zoneFromNormalized turns into a damage zone). Fixed modes aim at a part's centre.
+-- Auto ranks every body part's best zone by Hitbox.mult for the equipped weapon's damage class,
+-- so an SMG and a sniper do not want the same spot, and takes the best one that has a clear line.
+
+local function pointOn(ent, part, frac)
+	if not frac or frac == 0 then return part.Position end
+	return part.CFrame * Vector3.new(0, frac * trueSize(ent, part).Y * 0.5, 0)
+end
+
+local function fixedPart(ent)
 	local part = AimPart.Value
 	if part == 'Torso' then
 		return (ent.Character and ent.Character:FindFirstChild('Torso')) or ent.RootPart or ent.Head
@@ -891,15 +954,59 @@ local function aimPart(ent)
 	return ent.Head or ent.RootPart
 end
 
-local visionParams = RaycastParams.new()
-visionParams.FilterType = Enum.RaycastFilterType.Exclude
+local AUTO_FRACS = {0, 0.5, -0.5}
 
-local function canSee(origin, part)
-	local char = lplr.Character
-	visionParams.FilterDescendantsInstances = {char, part.Parent, workspace.CurrentCamera}
-	local offset = part.Position - origin
-	if offset.Magnitude < 0.01 then return true end
-	return workspace:Raycast(origin, offset, visionParams) == nil
+-- Best zone per body part, highest damage first.
+local function zoneOptions(ent, stats)
+	local list = {}
+	if not (hitbox and ent.Character) then return list end
+	local class = (stats and (stats.damageClass or stats.class)) or 'AR'
+	for _, name in hitbox.BodyParts do
+		local part = ent.Character:FindFirstChild(name)
+		if not (part and part:IsA('BasePart')) then continue end
+		local bestFrac, bestMult, bestZone = 0, -1, nil
+		for _, frac in AUTO_FRACS do
+			local okZone, zone = pcall(hitbox.zoneFromNormalized, name, frac)
+			if not okZone then continue end
+			local okMult, mult = pcall(hitbox.mult, class, zone)
+			if okMult and type(mult) == 'number' and mult > bestMult + 1e-6 then
+				bestFrac, bestMult, bestZone = frac, mult, zone
+			end
+		end
+		if bestMult > 0 then
+			list[#list + 1] = {part = part, frac = bestFrac, mult = bestMult, zone = bestZone}
+		end
+	end
+	table.sort(list, function(a, b) return a.mult > b.mult end)
+	return list
+end
+
+local aimCache = setmetatable({}, {__mode = 'k'})
+
+-- Returns part, frac, clear. `clear` is nil when nothing was tested (fixed modes).
+local function aimPart(ent, origin, stats)
+	if AimPart.Value ~= 'Auto' then return fixedPart(ent), 0, nil end
+
+	local now = os.clock()
+	local cached = aimCache[ent]
+	if cached and now - cached.at < 0.1 and cached.part.Parent then
+		return cached.part, cached.frac, cached.clear
+	end
+
+	local options = zoneOptions(ent, stats)
+	local choice
+	for _, option in options do
+		if canSee(origin, option.part, pointOn(ent, option.part, option.frac)) then
+			choice = option
+			break
+		end
+	end
+	local clear = choice ~= nil
+	choice = choice or options[1]
+	if not choice then return fixedPart(ent), 0, nil end
+
+	aimCache[ent] = {at = now, part = choice.part, frac = choice.frac, clear = clear}
+	return choice.part, choice.frac, clear
 end
 
 local function eligible(ent)
@@ -919,23 +1026,29 @@ local function candidates(origin, aimDir)
 	local range = Range.Value
 	local needVision = VisibleOnly.Enabled and not Wallbang.Enabled
 	local found = {}
+	local stats = AimPart.Value == 'Auto' and weaponStats() or nil
 
 	for _, ent in entitylib.List do
 		if not eligible(ent) then continue end
-		local part = aimPart(ent)
+		local part, frac, clear = aimPart(ent, origin, stats)
 		if not part then continue end
 
-		local offset = part.Position - origin
+		local point = pointOn(ent, part, frac)
+		local offset = point - origin
 		local dist = offset.Magnitude
 		if dist < 0.5 or dist > range then continue end
 
 		local angle = math.acos(math.clamp(aimDir:Dot(offset / dist), -1, 1))
 		if angle > limit then continue end
-		if needVision and not canSee(origin, part) then continue end
+		if needVision then
+			if clear == nil then clear = canSee(origin, part, point) end
+			if not clear then continue end
+		end
 
 		found[#found + 1] = {
 			entity = ent,
 			part = part,
+			frac = frac,
 			dist = dist,
 			angle = angle,
 			health = (ent.Humanoid and ent.Humanoid.Health) or math.huge
@@ -1044,19 +1157,13 @@ end
 
 -- ── Solver ───────────────────────────────────────────────────────────────────
 
-local function weaponStats()
-	if not weaponService then return nil end
-	local ok, stats = pcall(weaponService.getStats)
-	return ok and type(stats) == 'table' and stats or nil
-end
-
 -- Uses the game's own intercept/aimDir so the solution matches the simulation the server runs on
 -- the other side. intercept walks the target's velocity forward to the impact time; aimDir raises
 -- the barrel by however much the round drops over that flight.
-local function solveDirection(origin, part, ent, stats)
+local function solveDirection(origin, part, frac, ent, stats)
 	local v0 = (stats and type(stats.v0) == 'number' and stats.v0 > 1) and stats.v0 or FALLBACK_SPEED
 	local drag = (stats and type(stats.drag) == 'number') and stats.drag or 0
-	local point = part.Position
+	local point = pointOn(ent, part, frac)
 
 	if ballistics and ballistics.intercept then
 		local velocity = ent.RootPart and ent.RootPart.AssemblyLinearVelocity or Vector3.zero
@@ -1108,7 +1215,7 @@ local function aimSolve(camDir)
 	if not pick then return nil end
 
 	local stats = weaponStats()
-	local dir, point = solveDirection(origin, pick.part, pick.entity, stats)
+	local dir, point = solveDirection(origin, pick.part, pick.frac, pick.entity, stats)
 	if not dir then return nil end
 
 	currentTarget, currentPoint, currentDist = pick.entity, point, pick.dist
@@ -1118,6 +1225,7 @@ local function aimSolve(camDir)
 	pendingShot = {
 		entity = pick.entity,
 		part = pick.part,
+		frac = pick.frac,
 		point = point,
 		origin = origin,
 		dir = dir,
@@ -1183,17 +1291,18 @@ local function flightTime(stats, distance)
 end
 
 -- ── Origin scan ──────────────────────────────────────────────────────────────
--- Searches points within Shift Distance of your HumanoidRootPart for one with an unbroken line
--- HRP -> point -> target, so the claimed origin is somewhere you could physically have fired
--- from. Points nearer the target are tried first. Returns nil when nothing in range is clear.
+-- Everything that decides whether a shot can reach its aim point from a given origin, and where
+-- to move the claimed origin when it cannot.
 
 local shiftParams = RaycastParams.new()
 shiftParams.FilterType = Enum.RaycastFilterType.Exclude
 
--- Judged the way the server's bullet walk judges it: parts the game's own passThrough accepts
--- (glass, non-colliding props) do not stop a bullet, so they must not count as cover here either.
--- Otherwise an origin gets rejected for a wall the server would shoot straight through, and a
--- "clear" one can still be blocked by the real thing, which is what made the shift inconsistent.
+-- Judged the way the bullet walk judges it: parts the game's own passThrough accepts (non-colliding
+-- props, dead bodies) do not stop a bullet, and neither does Glass -- stepSegment claims the pane
+-- and keeps going -- so none of them may count as cover here. Otherwise an origin gets rejected for
+-- a window the shot would cross, which is what made the shift inconsistent.
+local collectionService = game:GetService('CollectionService')
+
 local function segmentClear(from, to)
 	local offset = to - from
 	if offset.Magnitude < 0.05 then return true end
@@ -1206,29 +1315,66 @@ local function segmentClear(from, to)
 		params.FilterDescendantsInstances = ignore
 		local hit = workspace:Raycast(from, to - from, params)
 		if not hit then return true end
-		local ok, passes = false, false
-		if pass then ok, passes = pcall(pass, hit.Instance) end
-		if not (ok and passes) then return false end
+		local passes = collectionService:HasTag(hit.Instance, 'Glass')
+		if not passes and pass then
+			local ok, value = pcall(pass, hit.Instance)
+			passes = ok and value
+		end
+		if not passes then return false end
 		ignore[#ignore + 1] = hit.Instance
 	end
 	return false
 end
 
-local function shotBlocked(origin, part)
-	local char = lplr.Character
-	shiftParams.FilterDescendantsInstances = {char, part.Parent, workspace.CurrentCamera, workspace:FindFirstChild('__vapeTracers')}
-	return not segmentClear(origin, part.Position)
+-- Walks the shot the way both simulations do: Ballistics.position in short time slices from the
+-- origin along the solved direction, each slice tested as a segment. A straight line from the
+-- origin to the target ignores drop, so at range it calls an arc clear that clips a ledge.
+local ARC_SLICE = 0.05
+
+local function arcClear(origin, dir, stats, distance)
+	if not (ballistics and ballistics.position) then return true end
+	local v0 = (stats and type(stats.v0) == 'number' and stats.v0 > 1) and stats.v0 or FALLBACK_SPEED
+	local drag = (stats and type(stats.drag) == 'number') and stats.drag or 0
+	local total = flightTime(stats, distance)
+	local previous = origin
+	local t = 0
+	while t < total - 1e-4 do
+		t = math.min(t + ARC_SLICE, total)
+		local ok, point = pcall(ballistics.position, origin, dir, v0, drag, t)
+		if not (ok and typeof(point) == 'Vector3') then return true end
+		if not segmentClear(previous, point) then return false end
+		previous = point
+	end
+	return true
 end
 
-local function findShiftOrigin(part)
+local function shiftIgnore(ent, part)
+	shiftParams.FilterDescendantsInstances = {lplr.Character, part.Parent, workspace.CurrentCamera, workspace:FindFirstChild('__vapeTracers')}
+end
+
+-- Whether a shot leaving `origin` along its solved arc reaches the aim point unobstructed.
+local function pointReachable(origin, ent, part, frac, stats)
+	shiftIgnore(ent, part)
+	local dir, lead = solveDirection(origin, part, frac, ent, stats)
+	if not dir then return false end
+	return arcClear(origin, dir, stats, (lead - origin).Magnitude)
+end
+
+local shiftCache = setmetatable({}, {__mode = 'k'})
+
+-- Searches points within Shift Distance of your HumanoidRootPart for one whose arc to the aim
+-- point is clear and which you could physically have reached: the line HRP -> point must be clear
+-- too. "Closest To Me" tries the smallest move first so the claimed origin strays as little as it
+-- can from where you are; "Closest To Target" tries the point nearest the target first. The last
+-- offset that worked for this enemy is tried before anything else.
+local function findShiftOrigin(ent, part, frac, stats)
 	local char = lplr.Character
 	local root = char and char:FindFirstChild('HumanoidRootPart')
 	if not root then return nil end
-	local tracers = workspace:FindFirstChild('__vapeTracers')
-	shiftParams.FilterDescendantsInstances = {char, part.Parent, workspace.CurrentCamera, tracers}
+	shiftIgnore(ent, part)
 
 	local base = root.Position
-	local target = part.Position
+	local target = pointOn(ent, part, frac)
 	local toTarget = target - base
 	if toTarget.Magnitude < 0.5 then return nil end
 	local forward = toTarget.Unit
@@ -1241,6 +1387,8 @@ local function findShiftOrigin(part)
 	for _, scale in {1, 0.66, 0.33} do
 		local r = radius * scale
 		points[#points + 1] = base + forward * r
+		points[#points + 1] = base + Vector3.yAxis * r
+		points[#points + 1] = base - Vector3.yAxis * r
 		for step = 0, 7 do
 			local a = step * math.pi / 4
 			local side = (right * math.cos(a) + up * math.sin(a)) * r
@@ -1249,14 +1397,52 @@ local function findShiftOrigin(part)
 		end
 	end
 	points[#points + 1] = base
+
+	local byTarget = ShiftOrder.Value == 'Closest To Target'
 	table.sort(points, function(a, b)
-		return (a - target).Magnitude < (b - target).Magnitude
+		if byTarget then return (a - target).Magnitude < (b - target).Magnitude end
+		return (a - base).Magnitude < (b - base).Magnitude
 	end)
 
+	local cached = shiftCache[ent]
+	if cached and os.clock() - cached.at < 0.75 and cached.offset.Magnitude <= radius + 0.01 then
+		table.insert(points, 1, base + cached.offset)
+	end
+
 	for _, point in points do
-		if segmentClear(base, point) and segmentClear(point, target) then
+		shiftIgnore(ent, part)
+		if segmentClear(base, point) and segmentClear(point, target) and pointReachable(point, ent, part, frac, stats) then
+			shiftCache[ent] = {offset = point - base, at = os.clock()}
 			return point, (point - base).Magnitude
 		end
+	end
+	shiftCache[ent] = nil
+	return nil
+end
+
+-- Picks what to shoot at when the chosen point is behind cover. With Auto aim, first any other
+-- zone that is already clear from the real origin (no shift needed), then the best zone that a shifted origin can reach. Returns origin, part, frac, moved.
+local function resolveBlocked(origin, ent, part, frac, stats)
+	if pointReachable(origin, ent, part, frac, stats) then return origin, part, frac, nil end
+
+	local options = AimPart.Value == 'Auto' and zoneOptions(ent, stats) or {}
+	local others = {}
+	for _, option in options do
+		if option.part ~= part or option.frac ~= frac then others[#others + 1] = option end
+	end
+
+	for _, option in others do
+		if pointReachable(origin, ent, option.part, option.frac, stats) then
+			return origin, option.part, option.frac, nil
+		end
+	end
+
+	local found, moved = findShiftOrigin(ent, part, frac, stats)
+	if found then return found, part, frac, moved end
+	for index = 1, math.min(#others, 3) do
+		local option = others[index]
+		found, moved = findShiftOrigin(ent, option.part, option.frac, stats)
+		if found then return found, option.part, option.frac, moved end
 	end
 	return nil
 end
@@ -1271,8 +1457,16 @@ local function installWeaponHooks()
 	-- The client's own claim for a shot we already claimed. Two claims on one shotId is a
 	-- contradiction nothing legitimate produces, so drop it rather than let both through.
 	kobalt.remoteFilters[hitRemote] = function(_, payload)
-		if type(payload) == 'table' and forcedShots[payload.shotId] then
-			return false
+		if type(payload) ~= 'table' then return end
+		if forcedShots[payload.shotId] then return false end
+		-- The game's own claim on an expanded hitbox lands on the inflated surface, which is outside
+		-- the part the server checks. Pull it back inside the real box.
+		local part = payload.part
+		if typeof(part) == 'Instance' and part:IsA('BasePart') and typeof(payload.hitPos) == 'Vector3' then
+			local ent = entitylib.getEntity(part.Parent)
+			if ent and expandedBy(ent, part) > 0 then
+				payload.hitPos = clampToTrueBox(ent, part, payload.hitPos)
+			end
 		end
 	end
 
@@ -1289,22 +1483,27 @@ local function installWeaponHooks()
 		local target = shot.point
 		local shiftedFrom
 
-		-- Only a blocked shot needs a new origin. Moving an already clear one just hands the server a
-		-- position that differs from where the client really fired for nothing. Wallbang uses the
-		-- same shift, since the server's own walk stops at the wall the client's no longer does.
-		if (OriginShift.Enabled or Wallbang.Enabled) and typeof(target) == 'Vector3' and shot.part.Parent
-			and shotBlocked(origin, shot.part) then
-			local found, moved = findShiftOrigin(shot.part)
-			if found then
-				origin = found
-				payload.origin = origin
-				-- Re-solve from the new origin so lead and drop still land on the target.
-				local dir = solveDirection(origin, shot.part, shot.entity, shot.stats)
-				payload.dir = dir or (target - origin).Unit
-				lastShift.at, lastShift.distance = os.clock(), moved
-				shiftedFrom = origin
+		-- Only a blocked shot needs anything done. Moving an already clear one just hands the server
+		-- a position that differs from where the client really fired for nothing. Wallbang uses the
+		-- same resolution, since the server's own walk stops at the wall the client's no longer does.
+		if (OriginShift.Enabled or Wallbang.Enabled) and typeof(target) == 'Vector3' and shot.part.Parent then
+			local newOrigin, part, frac, moved = resolveBlocked(origin, shot.entity, shot.part, shot.frac, shot.stats)
+			if newOrigin and part.Parent and (newOrigin ~= origin or part ~= shot.part or frac ~= shot.frac) then
+				-- Swapped to a zone that is clear from where you stand, or to a shifted origin.
+				shot.part, shot.frac = part, frac
+				if newOrigin ~= origin then
+					origin = newOrigin
+					payload.origin = origin
+					lastShift.at, lastShift.distance = os.clock(), moved
+					shiftedFrom = origin
+				end
+				-- Re-solve from the final origin so lead and drop still land on the target.
+				local dir, point = solveDirection(origin, shot.part, shot.frac, shot.entity, shot.stats)
+				payload.dir = dir or (pointOn(shot.entity, shot.part, shot.frac) - origin).Unit
+				target = point or target
+				shot.point = target
 			end
-			-- Nothing clear within range: the shot keeps its real origin and Wallbang handles it.
+			-- Nothing reachable within range: the shot keeps its real origin and Wallbang handles it.
 		end
 
 		-- The rewrite above only changes what the server is told. The client still draws its
@@ -1322,7 +1521,9 @@ local function installWeaponHooks()
 		end
 
 		if ForceHit.Enabled and shot.part.Parent then
-			local distance = (shot.part.Position - origin).Magnitude
+			-- The real aim point, inside the part's true bounds, so an expanded hitbox never moves it.
+			local claimPoint = pointOn(shot.entity, shot.part, shot.frac)
+			local distance = (claimPoint - origin).Magnitude
 			rememberForced(payload.shotId)
 			-- Queued, not sent inline: this runs inside the FireServer hook, so the claim has to
 			-- leave after the shot it belongs to.
@@ -1330,8 +1531,8 @@ local function installWeaponHooks()
 				kobalt.fireServer(hitRemote, {
 					shotId = payload.shotId,
 					part = shot.part,
-					hitPos = shot.part.Position,
-					hitNormal = (origin - shot.part.Position).Unit,
+					hitPos = claimPoint,
+					hitNormal = (origin - claimPoint).Unit,
 					fly = flightTime(shot.stats, distance),
 					pellet = 1
 				})
@@ -1406,13 +1607,14 @@ local function visibilityState()
 	local ent = lockedTarget
 	if not (SilentAim.Enabled and ent) then return nil end
 	if not (ent.Character and ent.Character.Parent) then return nil end
-	local part = aimPart(ent)
-	if not (part and part.Parent) then return nil end
 	local camera = workspace.CurrentCamera
 	if not camera then return nil end
 
 	local cf = camera.CFrame
-	if canSee(shotOrigin(cf.Position, cf.LookVector), part) then
+	local origin = shotOrigin(cf.Position, cf.LookVector)
+	local part, frac = aimPart(ent, origin, AimPart.Value == 'Auto' and weaponStats() or nil)
+	if not (part and part.Parent) then return nil end
+	if canSee(origin, part, pointOn(ent, part, frac)) then
 		return 'VISIBLE', CLEAR_COLOUR
 	end
 	if wallbangActive then return 'THROUGH WALL', WARN_COLOUR end
@@ -1431,7 +1633,7 @@ local function updateLiveShift()
 	end
 	local now = os.clock()
 	if liveShift.target == livePick.entity and now - liveShift.at < SHIFT_SCAN_INTERVAL then return end
-	local point, moved = findShiftOrigin(livePick.part)
+	local point, moved = findShiftOrigin(livePick.entity, livePick.part, livePick.frac, weaponStats())
 	liveShift.at, liveShift.target = now, livePick.entity
 	liveShift.found, liveShift.moved = point ~= nil, moved or 0
 end
@@ -1553,8 +1755,8 @@ local function liveScan(camera)
 	end
 	pick.at = os.clock()
 	livePick = pick
-	local _, point = solveDirection(origin, pick.part, pick.entity, weaponStats())
-	currentTarget, currentPoint, currentDist = pick.entity, point or pick.part.Position, pick.dist
+	local _, point = solveDirection(origin, pick.part, pick.frac, pick.entity, weaponStats())
+	currentTarget, currentPoint, currentDist = pick.entity, point or pointOn(pick.entity, pick.part, pick.frac), pick.dist
 end
 
 local function redraw()
@@ -1783,8 +1985,8 @@ HitChance = SilentAim:CreateSlider({
 })
 AimPart = SilentAim:CreateDropdown({
 	Name = 'Aim Part',
-	List = {'Head', 'Torso', 'Root'},
-	Tooltip = 'Torso and Root are more forgiving on moving targets'
+	List = {'Auto', 'Head', 'Torso', 'Root'},
+	Tooltip = 'Auto picks the highest-damage zone for your weapon class that has a clear line, and falls back to other zones when cover or Origin Shift allow one. Works against expanded hitboxes: points are kept inside the real part'
 })
 Wallbang = SilentAim:CreateToggle({
 	Name = 'Wallbang',
@@ -1830,6 +2032,12 @@ ShiftDistance = SilentAim:CreateSlider({
 	Suffix = ' studs',
 	Darker = true,
 	Tooltip = 'How far from your HumanoidRootPart to search for an origin with a clear line to the target'
+})
+ShiftOrder = SilentAim:CreateDropdown({
+	Name = 'Shift Order',
+	List = {'Closest To Me', 'Closest To Target'},
+	Darker = true,
+	Tooltip = 'Closest To Me moves the claimed origin as little as possible; Closest To Target tries the point nearest the enemy first'
 })
 ShiftTracer = SilentAim:CreateToggle({
 	Name = 'Shift Tracer',
