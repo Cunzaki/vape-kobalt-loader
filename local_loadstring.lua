@@ -1367,14 +1367,39 @@ local function visibilityState()
 	return 'NO LINE', BLOCKED_COLOUR
 end
 
--- Armed versus actually applied. A shift only happens when the target is further away than the
--- shift distance, so at close range the toggle is on and nothing is being rewritten.
+-- Live origin scan against the locked target, throttled because each pass is up to ~100 rays.
+-- The bar shows how far from your HRP the chosen origin sits, out of the Shift Distance set.
+local liveShift = {at = 0, found = false, moved = 0, target = nil}
+local SHIFT_SCAN_INTERVAL = 0.1
+
+local function updateLiveShift()
+	if not (SilentAim.Enabled and OriginShift.Enabled and livePick and livePick.part.Parent) then
+		liveShift.target = nil
+		return
+	end
+	local now = os.clock()
+	if liveShift.target == livePick.entity and now - liveShift.at < SHIFT_SCAN_INTERVAL then return end
+	local point, moved = findShiftOrigin(livePick.part)
+	liveShift.at, liveShift.target = now, livePick.entity
+	liveShift.found, liveShift.moved = point ~= nil, moved or 0
+end
+
+-- Returns the text, colour, and bar fill (0..1) for the shift line.
 local function shiftState()
 	if not (SilentAim.Enabled and OriginShift.Enabled) then return nil end
+	local max = ShiftDistance.Value
 	if os.clock() - lastShift.at < 0.4 then
-		return ('ORIGIN SHIFT  %.1f studs'):format(lastShift.distance), CLEAR_COLOUR
+		return ('ORIGIN SHIFT  FIRED  %.1f / %.1f studs'):format(lastShift.distance, max),
+			CLEAR_COLOUR, math.clamp(lastShift.distance / max, 0, 1)
 	end
-	return 'ORIGIN SHIFT  armed', IDLE_COLOUR
+	if not liveShift.target then
+		return 'ORIGIN SHIFT  no target', IDLE_COLOUR, 0
+	end
+	if liveShift.found then
+		return ('ORIGIN SHIFT  LINE  %.1f / %.1f studs'):format(liveShift.moved, max),
+			CLEAR_COLOUR, math.clamp(liveShift.moved / max, 0, 1)
+	end
+	return ('ORIGIN SHIFT  NO LINE within %.1f studs'):format(max), BLOCKED_COLOUR, 1
 end
 
 local function removeDrawings()
@@ -1517,12 +1542,20 @@ local function redraw()
 			status.vis.Position = Vector2.new(aim.X - status.vis.TextBounds.X / 2, y)
 			y += 15
 		end
-		local shiftText, shiftColour = shiftState()
+		updateLiveShift()
+		local shiftText, shiftColour, fill = shiftState()
 		status.shift.Visible = shiftText ~= nil
+		status.barBg.Visible = shiftText ~= nil
+		status.barFill.Visible = shiftText ~= nil and fill > 0
 		if shiftText then
 			status.shift.Text = shiftText
 			status.shift.Color = shiftColour
 			status.shift.Position = Vector2.new(aim.X - status.shift.TextBounds.X / 2, y)
+			local width, height = 120, 4
+			local barPos = Vector2.new(aim.X - width / 2, y + 16)
+			status.barBg.Position, status.barBg.Size = barPos, Vector2.new(width, height)
+			status.barFill.Position, status.barFill.Size = barPos, Vector2.new(width * fill, height)
+			status.barFill.Color = shiftColour
 		end
 	end
 
@@ -1604,6 +1637,15 @@ local function syncDrawings()
 			text.Transparency = 1
 			text.Visible = false
 			status[key] = text
+		end
+		for _, key in {'barBg', 'barFill'} do
+			local bar = Drawing.new('Square')
+			bar.Filled = true
+			bar.Thickness = 1
+			bar.Transparency = key == 'barBg' and 0.5 or 1
+			bar.Color = Color3.fromRGB(30, 30, 35)
+			bar.Visible = false
+			status[key] = bar
 		end
 	elseif not StatusText.Enabled and status.vis then
 		for _, obj in status do
