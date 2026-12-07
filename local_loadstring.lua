@@ -1540,7 +1540,7 @@ local function findShiftOrigin(ent, part, frac, stats)
 	-- one ray each, and anything that fails it would fail the arc as well.
 	local pass = {}
 	local cached = shiftCache[ent]
-	if cached and os.clock() - cached.at < 0.75 and cached.offset.Magnitude <= radius + 0.01 then
+	if cached and os.clock() - cached.at < 1.5 and cached.offset.Magnitude <= radius + 0.01 then
 		pass[1] = {point = base + cached.offset, score = -1}
 	end
 	for _, point in points do
@@ -1552,7 +1552,7 @@ local function findShiftOrigin(ent, part, frac, stats)
 
 	-- Stage 2: you must be able to get there. Stage 3, the full arc, is the expensive one, so it
 	-- only runs on the best few that survive.
-	local arcsLeft = 4
+	local arcsLeft = 8
 	for _, entry in pass do
 		local point = entry.point
 		if reachableFromRoot(base, point, part) then
@@ -1797,7 +1797,9 @@ local function updateLiveShift()
 	local now = os.clock()
 	if liveShift.target == pick.entity and now - liveShift.at < SHIFT_SCAN_INTERVAL then return end
 	local stats = weaponStats()
+	local sameTarget = liveShift.target == pick.entity
 	liveShift.at, liveShift.target = now, pick.entity
+	if not sameTarget then liveShift.lastFound = nil end
 	-- A target you can already hit needs no shift, and that is the common case the moment cover
 	-- opens up. Answering it with one arc test instead of the full search is what keeps the
 	-- frame steady exactly when the target becomes shootable.
@@ -1813,7 +1815,15 @@ local function updateLiveShift()
 	if not liveShift.clear then
 		point, moved = findShiftOrigin(pick.entity, pick.part, pick.frac, stats)
 	end
-	liveShift.found, liveShift.moved = point ~= nil, moved or 0
+	if point then
+		liveShift.lastFound, liveShift.foundMoved = now, moved or 0
+	elseif sameTarget and liveShift.lastFound and now - liveShift.lastFound < 0.5 then
+		-- One empty scan right after a good one is almost always the target or you shifting a hair
+		-- (a candidate ring changes with every step), not cover closing. Hold the last answer briefly
+		-- so the bar does not strobe between LINE and NO LINE.
+		point, moved = true, liveShift.foundMoved
+	end
+	liveShift.found, liveShift.moved = point ~= nil and point ~= false, moved or 0
 	-- How far the target actually is, so the bar can explain a short search instead of looking dead.
 	local root = lplr.Character and lplr.Character:FindFirstChild('HumanoidRootPart')
 	liveShift.range = root and (pointOn(pick.entity, pick.part, pick.frac) - root.Position).Magnitude or 0
