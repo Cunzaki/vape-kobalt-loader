@@ -1474,6 +1474,8 @@ local function pointReachable(origin, ent, part, frac, stats)
 	return arcClear(origin, dir, stats, (lead - origin).Magnitude)
 end
 
+-- Counts from the most recent origin search, for the debug print.
+local lastScan = nil
 local shiftCache = setmetatable({}, {__mode = 'k'})
 -- Last scan answer per target, shared between the status bar and the shot. `point == false` means
 -- "scanned, nothing reachable" so a shot does not immediately repeat a failed search.
@@ -1517,14 +1519,24 @@ local function findShiftOrigin(ent, part, frac, stats)
 	-- corner is cleared by stepping out and forward, not by backing away; sideways and vertical
 	-- steps cover doorways, windows and ledges. Building them is free -- the cost is in the rays,
 	-- and those are staged below so a point is only paid for as far as it keeps passing.
-	local dirs = {
-		forward, right, -right, up, -up,
-		(forward + right).Unit, (forward - right).Unit, (forward + up).Unit, (forward - up).Unit,
-		(right + up).Unit, (right - up).Unit, (-right + up).Unit, (-right - up).Unit,
-		(forward + right + up).Unit, (forward + right - up).Unit, (forward - right + up).Unit, (forward - right - up).Unit
-	}
+	-- Every combination of -1/0/1 along forward, right and up: 26 directions that cover the space
+	-- evenly. The target-leaning ones are not special-cased any more; ordering by distance already
+	-- tries the cheap nearby points first.
+	local dirs = {}
+	for f = -1, 1 do
+		for r = -1, 1 do
+			for u = -1, 1 do
+				if f ~= 0 or r ~= 0 or u ~= 0 then
+					dirs[#dirs + 1] = (forward * f + right * r + up * u).Unit
+				end
+			end
+		end
+	end
+	-- Five shells, so the edge of what clears cover is sampled every fifth of the radius instead of
+	-- three coarse steps. With a corner that only opens at the far reach, sparse shells meant a
+	-- hair of movement flipped which sample landed in the opening, and the result strobed.
 	local points = {}
-	for _, scale in {0.3, 0.6, 1} do
+	for _, scale in {0.2, 0.4, 0.6, 0.8, 1} do
 		for _, dir in dirs do
 			points[#points + 1] = base + dir * (radius * scale)
 		end
@@ -1553,12 +1565,15 @@ local function findShiftOrigin(ent, part, frac, stats)
 	-- Stage 2: you must be able to get there. Stage 3, the full arc, is the expensive one, so it
 	-- only runs on the best few that survive.
 	local arcsLeft = 8
+	local stage1, stage2 = #pass, 0
 	for _, entry in pass do
 		local point = entry.point
 		if reachableFromRoot(base, point, part) then
+			stage2 += 1
 			if pointReachable(point, ent, part, frac, stats) then
 				shiftCache[ent] = {offset = point - base, at = os.clock()}
 				shiftResult[ent] = {part = part, frac = frac, point = point, moved = (point - base).Magnitude, at = os.clock()}
+				lastScan = {candidates = #points, straight = stage1, standable = stage2, found = true, radius = radius}
 				return point, (point - base).Magnitude
 			end
 			arcsLeft -= 1
@@ -1568,6 +1583,7 @@ local function findShiftOrigin(ent, part, frac, stats)
 	shiftCache[ent] = nil
 	-- Remember the miss too: without it the shot re-runs the whole failed search immediately.
 	shiftResult[ent] = {part = part, frac = frac, point = false, moved = 0, at = os.clock()}
+	lastScan = {candidates = #points, straight = stage1, standable = stage2, found = false, radius = radius}
 	return nil
 end
 
@@ -1817,13 +1833,20 @@ local function updateLiveShift()
 	end
 	if point then
 		liveShift.lastFound, liveShift.foundMoved = now, moved or 0
-	elseif sameTarget and liveShift.lastFound and now - liveShift.lastFound < 0.5 then
+	elseif sameTarget and liveShift.lastFound and now - liveShift.lastFound < 0.8 then
 		-- One empty scan right after a good one is almost always the target or you shifting a hair
 		-- (a candidate ring changes with every step), not cover closing. Hold the last answer briefly
 		-- so the bar does not strobe between LINE and NO LINE.
 		point, moved = true, liveShift.foundMoved
 	end
-	liveShift.found, liveShift.moved = point ~= nil and point ~= false, moved or 0
+	local nowFound = point ~= nil and point ~= false
+	if Debug.Enabled and (nowFound ~= liveShift.found or liveShift.clear ~= liveShift.printedClear) and lastScan then
+		liveShift.printedClear = liveShift.clear
+		print(('[KOBALT] shift scan: clear=%s found=%s held=%s | %d candidates, %d straight, %d standable, radius %.1f, part %s'):format(
+			tostring(liveShift.clear), tostring(lastScan.found), tostring(nowFound and not lastScan.found),
+			lastScan.candidates, lastScan.straight, lastScan.standable, lastScan.radius, pick.part.Name))
+	end
+	liveShift.found, liveShift.moved = nowFound, moved or 0
 	-- How far the target actually is, so the bar can explain a short search instead of looking dead.
 	local root = lplr.Character and lplr.Character:FindFirstChild('HumanoidRootPart')
 	liveShift.range = root and (pointOn(pick.entity, pick.part, pick.frac) - root.Position).Magnitude or 0
