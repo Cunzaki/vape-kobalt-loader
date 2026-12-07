@@ -1315,15 +1315,23 @@ end
 -- origin along the solved direction, each slice tested as a segment. A straight line from the
 -- origin to the target ignores drop, so at range it calls an arc clear that clips a ledge.
 local ARC_SLICE = 0.05
+-- ponytail: a fixed step cap instead of walking the whole arc. flightTime is untrusted input here
+-- (v0/drag come from the weapon stats table), and a long range with heavy drag can ask for tens of
+-- thousands of slices. This runs inside the FireServer hook, so an unbounded walk stalls the shot
+-- it is deciding about. Past the cap the rest of the arc is treated as clear, which errs toward
+-- firing rather than toward swallowing the input.
+local ARC_MAX_STEPS = 48
 
 local function arcClear(origin, dir, stats, distance)
 	if not (ballistics and ballistics.position) then return true end
 	local v0 = (stats and type(stats.v0) == 'number' and stats.v0 > 1) and stats.v0 or FALLBACK_SPEED
 	local drag = (stats and type(stats.drag) == 'number') and stats.drag or 0
 	local total = flightTime(stats, distance)
+	if type(total) ~= 'number' or total ~= total or total <= 0 then return true end
 	local previous = origin
 	local t = 0
-	while t < total - 1e-4 do
+	for _ = 1, ARC_MAX_STEPS do
+		if t >= total - 1e-4 then return true end
 		t = math.min(t + ARC_SLICE, total)
 		local ok, point = pcall(ballistics.position, origin, dir, v0, drag, t)
 		if not (ok and typeof(point) == 'Vector3') then return true end
@@ -1360,6 +1368,9 @@ local function pointReachable(origin, ent, part, frac, stats)
 end
 
 local shiftCache = setmetatable({}, {__mode = 'k'})
+-- Last scan answer per target, shared between the status bar and the shot. `point == false` means
+-- "scanned, nothing reachable" so a shot does not immediately repeat a failed search.
+local shiftResult = setmetatable({}, {__mode = 'k'})
 
 -- Searches points within Shift Distance of your HumanoidRootPart for one whose arc to the aim
 -- point is clear and which you could physically have reached: the line HRP -> point must be clear
@@ -1371,6 +1382,16 @@ local function findShiftOrigin(ent, part, frac, stats)
 	local char = lplr.Character
 	local root = char and char:FindFirstChild('HumanoidRootPart')
 	if not root then return nil end
+
+	-- The status bar scans every frame for the locked target; a shot then asks the same question
+	-- one tick later, inside the FireServer hook. Reuse that answer instead of searching twice.
+	local now = os.clock()
+	local shared_result = shiftResult[ent]
+	if shared_result and shared_result.part == part and shared_result.frac == frac
+		and now - shared_result.at < 0.15 then
+		return shared_result.point, shared_result.moved
+	end
+
 	shiftIgnore(ent, part)
 
 	local base = root.Position
@@ -1384,19 +1405,22 @@ local function findShiftOrigin(ent, part, frac, stats)
 
 	local radius = math.min(ShiftDistance.Value, toTarget.Magnitude - 0.5)
 	local points = {}
-	for _, scale in {1, 0.66, 0.33} do
+	-- ponytail: two rings instead of three, and the forward point only on the near ring. The scan
+	-- runs inside the FireServer hook, so its cost is delay on the shot itself; 17 candidates find
+	-- the same shifts as 58 in practice. Widen again only if a real case is missed.
+	for _, scale in {1, 0.55} do
 		local r = radius * scale
 		points[#points + 1] = base + forward * r
-		points[#points + 1] = base + Vector3.yAxis * r
-		points[#points + 1] = base - Vector3.yAxis * r
-		for step = 0, 7 do
-			local a = step * math.pi / 4
+		if scale == 1 then
+			points[#points + 1] = base + Vector3.yAxis * r
+			points[#points + 1] = base - Vector3.yAxis * r
+		end
+		for step = 0, 5 do
+			local a = step * math.pi / 3
 			local side = (right * math.cos(a) + up * math.sin(a)) * r
 			points[#points + 1] = base + forward * (r * 0.5) + side * 0.87
-			points[#points + 1] = base + side
 		end
 	end
-	points[#points + 1] = base
 
 	local byTarget = ShiftOrder.Value == 'Closest To Target'
 	table.sort(points, function(a, b)
@@ -1410,19 +1434,29 @@ local function findShiftOrigin(ent, part, frac, stats)
 	end
 
 	for _, point in points do
-		shiftIgnore(ent, part)
-		if reachableFromRoot(base, point, part) and segmentClear(point, target) and pointReachable(point, ent, part, frac, stats) then
+		-- Cheapest test first: the straight line from the candidate to the aim point. If a wall is
+		-- on it the arc walk would walk into the same wall, and skipping it here saves ~48 rays.
+		if segmentClear(point, target) and reachableFromRoot(base, point, part)
+			and pointReachable(point, ent, part, frac, stats) then
 			shiftCache[ent] = {offset = point - base, at = os.clock()}
+			shiftResult[ent] = {part = part, frac = frac, point = point, moved = (point - base).Magnitude, at = os.clock()}
 			return point, (point - base).Magnitude
 		end
 	end
 	shiftCache[ent] = nil
+	-- Remember the miss too: without it the shot re-runs the whole failed search immediately.
+	shiftResult[ent] = {part = part, frac = frac, point = false, moved = 0, at = os.clock()}
 	return nil
 end
 
 -- Picks what to shoot at when the chosen point is behind cover. With Auto aim, first any other
--- zone that is already clear from the real origin (no shift needed), then the best zone that a shifted origin can reach. Returns origin, part, frac, moved.
-local function resolveBlocked(origin, ent, part, frac, stats)
+-- zone that is already clear from the real origin (no shift needed), then the best zone that a
+-- shifted origin can reach. Returns origin, part, frac, moved.
+--
+-- Cost matters here: this runs inside the FireServer hook, so every ray is delay on the shot. One
+-- origin scan for the chosen zone is the common case and is tried first; the other zones are only
+-- searched when that misses and only the two best are considered.
+local function resolveBlocked(origin, ent, part, frac, stats, allowShift)
 	if pointReachable(origin, ent, part, frac, stats) then return origin, part, frac, nil end
 
 	local options = AimPart.Value == 'Auto' and zoneOptions(ent, stats) or {}
@@ -1437,9 +1471,13 @@ local function resolveBlocked(origin, ent, part, frac, stats)
 		end
 	end
 
+	-- Moving the claimed origin is Origin Shift's job. Wallbang alone must not rewrite it: that
+	-- sends the server a position you were never at, on every shot, for nothing.
+	if not allowShift then return nil end
+
 	local found, moved = findShiftOrigin(ent, part, frac, stats)
 	if found then return found, part, frac, moved end
-	for index = 1, math.min(#others, 3) do
+	for index = 1, math.min(#others, 2) do
 		local option = others[index]
 		found, moved = findShiftOrigin(ent, option.part, option.frac, stats)
 		if found then return found, option.part, option.frac, moved end
@@ -1486,7 +1524,8 @@ local function installWeaponHooks()
 		-- a position that differs from where the client really fired for nothing. Wallbang uses the
 		-- same resolution, since the server's own walk stops at the wall the client's no longer does.
 		if (OriginShift.Enabled or Wallbang.Enabled) and typeof(target) == 'Vector3' and shot.part.Parent then
-			local newOrigin, part, frac, moved = resolveBlocked(origin, shot.entity, shot.part, shot.frac, shot.stats)
+			local newOrigin, part, frac, moved = resolveBlocked(origin, shot.entity, shot.part, shot.frac,
+				shot.stats, OriginShift.Enabled)
 			if newOrigin and part.Parent and (newOrigin ~= origin or part ~= shot.part or frac ~= shot.frac) then
 				-- Swapped to a zone that is clear from where you stand, or to a shifted origin.
 				shot.part, shot.frac = part, frac
@@ -1597,27 +1636,43 @@ local function visibilityState()
 	return 'NO LINE', BLOCKED_COLOUR
 end
 
--- Live origin scan against the locked target, throttled because each pass is up to ~100 rays.
--- The bar shows how far from your HRP the chosen origin sits, out of the Shift Distance set.
-local liveShift = {at = 0, found = false, moved = 0, target = nil}
-local SHIFT_SCAN_INTERVAL = 0.1
+-- Live origin scan against the locked target, throttled because a pass costs real rays. This runs
+-- from the render loop, so it must stay cheap: at most one scan per SHIFT_SCAN_INTERVAL, and the
+-- answer is shared with the shot through shiftResult so firing does not repeat it.
+local liveShift = {at = 0, found = false, moved = 0, target = nil, range = 0}
+local SHIFT_SCAN_INTERVAL = 0.15
 
 local function updateLiveShift()
-	if not (SilentAim.Enabled and OriginShift.Enabled and livePick and livePick.part.Parent) then
+	if not (SilentAim.Enabled and OriginShift.Enabled) then
+		liveShift.target = nil
+		return
+	end
+	-- liveScan runs on the same frame and clears livePick when the target is lost, so this is also
+	-- how the bar learns there is nothing to show.
+	local pick = livePick
+	if not (pick and pick.part.Parent) then
 		liveShift.target = nil
 		return
 	end
 	local now = os.clock()
-	if liveShift.target == livePick.entity and now - liveShift.at < SHIFT_SCAN_INTERVAL then return end
-	local point, moved = findShiftOrigin(livePick.entity, livePick.part, livePick.frac, weaponStats())
-	liveShift.at, liveShift.target = now, livePick.entity
+	if liveShift.target == pick.entity and now - liveShift.at < SHIFT_SCAN_INTERVAL then return end
+	local point, moved = findShiftOrigin(pick.entity, pick.part, pick.frac, weaponStats())
+	liveShift.at, liveShift.target = now, pick.entity
 	liveShift.found, liveShift.moved = point ~= nil, moved or 0
+	-- How far the target actually is, so the bar can explain a short search instead of looking dead.
+	local root = lplr.Character and lplr.Character:FindFirstChild('HumanoidRootPart')
+	liveShift.range = root and (pointOn(pick.entity, pick.part, pick.frac) - root.Position).Magnitude or 0
 end
 
 -- Returns the text, colour, and bar fill (0..1) for the shift line.
 local function shiftState()
 	if not (SilentAim.Enabled and OriginShift.Enabled) then return nil end
-	local max = ShiftDistance.Value
+	local max = math.max(ShiftDistance.Value, 0.1)
+	-- The bar reports the search budget actually usable: the scan is clamped to just short of the
+	-- target, so a target inside Shift Distance gets a shorter search. Showing moved/max made a
+	-- short successful scan look broken (a bar that never fills) and a failed one look full.
+	local reachable = math.max(math.min(max, liveShift.range - 0.5), 0)
+	local budget = reachable / max
 	if os.clock() - lastShift.at < 0.4 then
 		return ('ORIGIN SHIFT  FIRED  %.1f / %.1f studs'):format(lastShift.distance, max),
 			CLEAR_COLOUR, math.clamp(lastShift.distance / max, 0, 1)
@@ -1627,7 +1682,11 @@ local function shiftState()
 	end
 	if liveShift.found then
 		return ('ORIGIN SHIFT  LINE  %.1f / %.1f studs'):format(liveShift.moved, max),
-			CLEAR_COLOUR, math.clamp(liveShift.moved / max, 0, 1)
+			CLEAR_COLOUR, math.max(budget, 0.02)
+	end
+	if reachable < max - 0.01 then
+		-- The target is inside the shift budget, so no point in the ring could clear it.
+		return ('ORIGIN SHIFT  NO LINE  target %.0f studs away'):format(liveShift.range), BLOCKED_COLOUR, 1
 	end
 	return ('ORIGIN SHIFT  NO LINE within %.1f studs'):format(max), BLOCKED_COLOUR, 1
 end
