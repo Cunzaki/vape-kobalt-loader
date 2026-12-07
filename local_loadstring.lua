@@ -899,15 +899,18 @@ local collectionService = game:GetService('CollectionService')
 
 -- `solid` stops at anything the game would physically stop a player on, ignoring the passThrough
 -- list a bullet uses. `point` is where on the part to look; the part's own position when omitted.
+local clearParams = RaycastParams.new()
+clearParams.FilterType = Enum.RaycastFilterType.Exclude
+
 local function segmentClear(from, to, ignore, solid)
 	local offset = to - from
 	if offset.Magnitude < 0.05 then return true end
 	local store = shared.__kobaltPassThrough
 	local pass = store and store.original
 	local list = table.clone(ignore or shiftParams.FilterDescendantsInstances)
-	local params = RaycastParams.new()
-	params.FilterType = Enum.RaycastFilterType.Exclude
-	params.RespectCanCollide = true
+	local params = clearParams
+	-- Bullets defer to passThrough for non-colliding parts; only the physical test honours CanCollide.
+	params.RespectCanCollide = solid == true
 	for _ = 1, 8 do
 		params.FilterDescendantsInstances = list
 		local hit = workspace:Raycast(from, to - from, params)
@@ -1325,12 +1328,10 @@ end
 -- origin along the solved direction, each slice tested as a segment. A straight line from the
 -- origin to the target ignores drop, so at range it calls an arc clear that clips a ledge.
 local ARC_SLICE = 0.05
--- ponytail: a fixed step cap instead of walking the whole arc. flightTime is untrusted input here
--- (v0/drag come from the weapon stats table), and a long range with heavy drag can ask for tens of
--- thousands of slices. This runs inside the FireServer hook, so an unbounded walk stalls the shot
--- it is deciding about. Past the cap the rest of the arc is treated as clear, which errs toward
--- firing rather than toward swallowing the input.
-local ARC_MAX_STEPS = 48
+-- Slices are spread evenly over the whole flight rather than stepping a fixed 0.05 s and giving up
+-- after N, so a long shot is judged end to end and a short one is not over-sampled. Bounded because
+-- v0/drag come from the weapon stats table and this runs inside the FireServer hook.
+local ARC_MIN_STEPS, ARC_MAX_STEPS = 4, 20
 
 local function arcClear(origin, dir, stats, distance)
 	if not (ballistics and ballistics.position) then return true end
@@ -1338,12 +1339,10 @@ local function arcClear(origin, dir, stats, distance)
 	local drag = (stats and type(stats.drag) == 'number') and stats.drag or 0
 	local total = flightTime(stats, distance)
 	if type(total) ~= 'number' or total ~= total or total <= 0 then return true end
+	local steps = math.clamp(math.ceil(total / ARC_SLICE), ARC_MIN_STEPS, ARC_MAX_STEPS)
 	local previous = origin
-	local t = 0
-	for _ = 1, ARC_MAX_STEPS do
-		if t >= total - 1e-4 then return true end
-		t = math.min(t + ARC_SLICE, total)
-		local ok, point = pcall(ballistics.position, origin, dir, v0, drag, t)
+	for step = 1, steps do
+		local ok, point = pcall(ballistics.position, origin, dir, v0, drag, total * step / steps)
 		if not (ok and typeof(point) == 'Vector3') then return true end
 		if not segmentClear(previous, point) then return false end
 		previous = point
@@ -1398,7 +1397,7 @@ local function findShiftOrigin(ent, part, frac, stats)
 	local now = os.clock()
 	local shared_result = shiftResult[ent]
 	if shared_result and shared_result.part == part and shared_result.frac == frac
-		and now - shared_result.at < 0.15 then
+		and now - shared_result.at < 0.2 then
 		return shared_result.point, shared_result.moved
 	end
 
@@ -1414,43 +1413,58 @@ local function findShiftOrigin(ent, part, frac, stats)
 	local up = right:Cross(forward).Unit
 
 	local radius = math.min(ShiftDistance.Value, toTarget.Magnitude - 0.5)
+	if radius < 0.2 then return nil end
+
+	-- Candidates sit on three shells around you. Directions lean toward the target because a
+	-- corner is cleared by stepping out and forward, not by backing away; sideways and vertical
+	-- steps cover doorways, windows and ledges. Building them is free -- the cost is in the rays,
+	-- and those are staged below so a point is only paid for as far as it keeps passing.
+	local dirs = {
+		forward, right, -right, up, -up,
+		(forward + right).Unit, (forward - right).Unit, (forward + up).Unit, (forward - up).Unit,
+		(right + up).Unit, (right - up).Unit, (-right + up).Unit, (-right - up).Unit,
+		(forward + right + up).Unit, (forward + right - up).Unit, (forward - right + up).Unit, (forward - right - up).Unit
+	}
 	local points = {}
-	-- ponytail: two rings instead of three, and the forward point only on the near ring. The scan
-	-- runs inside the FireServer hook, so its cost is delay on the shot itself; 17 candidates find
-	-- the same shifts as 58 in practice. Widen again only if a real case is missed.
-	for _, scale in {1, 0.55} do
-		local r = radius * scale
-		points[#points + 1] = base + forward * r
-		if scale == 1 then
-			points[#points + 1] = base + Vector3.yAxis * r
-			points[#points + 1] = base - Vector3.yAxis * r
-		end
-		for step = 0, 5 do
-			local a = step * math.pi / 3
-			local side = (right * math.cos(a) + up * math.sin(a)) * r
-			points[#points + 1] = base + forward * (r * 0.5) + side * 0.87
+	for _, scale in {0.3, 0.6, 1} do
+		for _, dir in dirs do
+			points[#points + 1] = base + dir * (radius * scale)
 		end
 	end
 
 	local byTarget = ShiftOrder.Value == 'Closest To Target'
-	table.sort(points, function(a, b)
-		if byTarget then return (a - target).Magnitude < (b - target).Magnitude end
-		return (a - base).Magnitude < (b - base).Magnitude
-	end)
-
-	local cached = shiftCache[ent]
-	if cached and os.clock() - cached.at < 0.75 and cached.offset.Magnitude <= radius + 0.01 then
-		table.insert(points, 1, base + cached.offset)
+	local function score(point)
+		if byTarget then return (point - target).Magnitude end
+		return (point - base).Magnitude
 	end
 
+	-- Stage 1: one straight ray from the candidate to the aim point. It rejects most points for
+	-- one ray each, and anything that fails it would fail the arc as well.
+	local pass = {}
+	local cached = shiftCache[ent]
+	if cached and os.clock() - cached.at < 0.75 and cached.offset.Magnitude <= radius + 0.01 then
+		pass[1] = {point = base + cached.offset, score = -1}
+	end
 	for _, point in points do
-		-- Cheapest test first: the straight line from the candidate to the aim point. If a wall is
-		-- on it the arc walk would walk into the same wall, and skipping it here saves ~48 rays.
-		if segmentClear(point, target) and reachableFromRoot(base, point, part)
-			and pointReachable(point, ent, part, frac, stats) then
-			shiftCache[ent] = {offset = point - base, at = os.clock()}
-			shiftResult[ent] = {part = part, frac = frac, point = point, moved = (point - base).Magnitude, at = os.clock()}
-			return point, (point - base).Magnitude
+		if segmentClear(point, target) then
+			pass[#pass + 1] = {point = point, score = score(point)}
+		end
+	end
+	table.sort(pass, function(a, b) return a.score < b.score end)
+
+	-- Stage 2: you must be able to get there. Stage 3, the full arc, is the expensive one, so it
+	-- only runs on the best few that survive.
+	local arcsLeft = 4
+	for _, entry in pass do
+		local point = entry.point
+		if reachableFromRoot(base, point, part) then
+			if pointReachable(point, ent, part, frac, stats) then
+				shiftCache[ent] = {offset = point - base, at = os.clock()}
+				shiftResult[ent] = {part = part, frac = frac, point = point, moved = (point - base).Magnitude, at = os.clock()}
+				return point, (point - base).Magnitude
+			end
+			arcsLeft -= 1
+			if arcsLeft <= 0 then break end
 		end
 	end
 	shiftCache[ent] = nil
@@ -1649,8 +1663,8 @@ end
 -- Live origin scan against the locked target, throttled because a pass costs real rays. This runs
 -- from the render loop, so it must stay cheap: at most one scan per SHIFT_SCAN_INTERVAL, and the
 -- answer is shared with the shot through shiftResult so firing does not repeat it.
-local liveShift = {at = 0, found = false, moved = 0, target = nil, range = 0}
-local SHIFT_SCAN_INTERVAL = 0.15
+local liveShift = {at = 0, found = false, clear = false, moved = 0, target = nil, range = 0}
+local SHIFT_SCAN_INTERVAL = 0.12
 
 local function updateLiveShift()
 	if not (SilentAim.Enabled and OriginShift.Enabled) then
@@ -1666,8 +1680,23 @@ local function updateLiveShift()
 	end
 	local now = os.clock()
 	if liveShift.target == pick.entity and now - liveShift.at < SHIFT_SCAN_INTERVAL then return end
-	local point, moved = findShiftOrigin(pick.entity, pick.part, pick.frac, weaponStats())
+	local stats = weaponStats()
 	liveShift.at, liveShift.target = now, pick.entity
+	-- A target you can already hit needs no shift, and that is the common case the moment cover
+	-- opens up. Answering it with one arc test instead of the full search is what keeps the
+	-- frame steady exactly when the target becomes shootable.
+	local camera = workspace.CurrentCamera
+	if camera then
+		local cf = camera.CFrame
+		local origin = shotOrigin(cf.Position, cf.LookVector)
+		liveShift.clear = pointReachable(origin, pick.entity, pick.part, pick.frac, stats)
+	else
+		liveShift.clear = false
+	end
+	local point, moved
+	if not liveShift.clear then
+		point, moved = findShiftOrigin(pick.entity, pick.part, pick.frac, stats)
+	end
 	liveShift.found, liveShift.moved = point ~= nil, moved or 0
 	-- How far the target actually is, so the bar can explain a short search instead of looking dead.
 	local root = lplr.Character and lplr.Character:FindFirstChild('HumanoidRootPart')
@@ -1689,6 +1718,9 @@ local function shiftState()
 	end
 	if not liveShift.target then
 		return 'ORIGIN SHIFT  no target', IDLE_COLOUR, 0
+	end
+	if liveShift.clear then
+		return 'ORIGIN SHIFT  CLEAR  no shift needed', CLEAR_COLOUR, 0
 	end
 	if liveShift.found then
 		return ('ORIGIN SHIFT  LINE  %.1f / %.1f studs'):format(liveShift.moved, max),
