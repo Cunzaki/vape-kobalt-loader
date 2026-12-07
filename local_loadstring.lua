@@ -887,16 +887,43 @@ local function weaponStats()
 	return ok and type(stats) == 'table' and stats or nil
 end
 
-local visionParams = RaycastParams.new()
-visionParams.FilterType = Enum.RaycastFilterType.Exclude
+local shiftParams = RaycastParams.new()
+shiftParams.FilterType = Enum.RaycastFilterType.Exclude
+
+-- Judged the way the bullet walk judges it: parts the game's own passThrough accepts (non-colliding
+-- props, dead bodies) do not stop a bullet, and neither does Glass -- stepSegment claims the pane
+-- and keeps going -- so none of them may count as cover. Every line-of-sight test in this file goes
+-- through here, so targeting, zone choice, the status text and the origin scan all agree with what
+-- the shot will actually do. `ignore` defaults to the origin scan's filter list.
+local collectionService = game:GetService('CollectionService')
+
+local function segmentClear(from, to, ignore)
+	local offset = to - from
+	if offset.Magnitude < 0.05 then return true end
+	local store = shared.__kobaltPassThrough
+	local pass = store and store.original
+	local list = table.clone(ignore or shiftParams.FilterDescendantsInstances)
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	for _ = 1, 8 do
+		params.FilterDescendantsInstances = list
+		local hit = workspace:Raycast(from, to - from, params)
+		if not hit then return true end
+		local passes = collectionService:HasTag(hit.Instance, 'Glass')
+		if not passes and pass then
+			local ok, value = pcall(pass, hit.Instance)
+			passes = ok and value
+		end
+		if not passes then return false end
+		list[#list + 1] = hit.Instance
+	end
+	return false
+end
 
 -- `point` is where on the part to look; the part's own position when omitted.
 local function canSee(origin, part, point)
-	local char = lplr.Character
-	visionParams.FilterDescendantsInstances = {char, part.Parent, workspace.CurrentCamera}
-	local offset = (point or part.Position) - origin
-	if offset.Magnitude < 0.01 then return true end
-	return workspace:Raycast(origin, offset, visionParams) == nil
+	return segmentClear(origin, point or part.Position,
+		{lplr.Character, part.Parent, workspace.CurrentCamera, workspace:FindFirstChild('__vapeTracers')})
 end
 
 -- ── Hitbox Expander ──────────────────────────────────────────────────────────
@@ -989,7 +1016,7 @@ local function aimPart(ent, origin, stats)
 
 	local now = os.clock()
 	local cached = aimCache[ent]
-	if cached and now - cached.at < 0.1 and cached.part.Parent then
+	if cached and now - cached.at < 0.1 and cached.part.Parent and cached.part:IsDescendantOf(ent.Character) then
 		return cached.part, cached.frac, cached.clear
 	end
 
@@ -1012,7 +1039,10 @@ end
 local function eligible(ent)
 	if ent.Character == lplr.Character then return false end
 	if not ent.Head or not ent.RootPart then return false end
+	if not (ent.Head.Parent and ent.RootPart.Parent and ent.Character.Parent) then return false end
 	if ent.Alive == false then return false end
+	local humanoid = ent.Humanoid
+	if humanoid and humanoid.Health <= 0 then return false end
 	if ent.NPC and not Target.NPCs.Enabled then return false end
 	if ent.Player and not Target.Players.Enabled then return false end
 	return isEnemy(ent)
@@ -1194,6 +1224,7 @@ local livePick
 -- is about to fire along. Returning nil leaves the shot exactly as the game built it.
 local function aimSolve(camDir)
 	currentTarget, currentPoint = nil, nil
+	pendingShot = nil
 	if not (alive() and SilentAim.Enabled) then return nil end
 	if typeof(camDir) ~= 'Vector3' or camDir.Magnitude < 0.0001 then return nil end
 	if not rollPassed() then return nil end
@@ -1293,38 +1324,6 @@ end
 -- ── Origin scan ──────────────────────────────────────────────────────────────
 -- Everything that decides whether a shot can reach its aim point from a given origin, and where
 -- to move the claimed origin when it cannot.
-
-local shiftParams = RaycastParams.new()
-shiftParams.FilterType = Enum.RaycastFilterType.Exclude
-
--- Judged the way the bullet walk judges it: parts the game's own passThrough accepts (non-colliding
--- props, dead bodies) do not stop a bullet, and neither does Glass -- stepSegment claims the pane
--- and keeps going -- so none of them may count as cover here. Otherwise an origin gets rejected for
--- a window the shot would cross, which is what made the shift inconsistent.
-local collectionService = game:GetService('CollectionService')
-
-local function segmentClear(from, to)
-	local offset = to - from
-	if offset.Magnitude < 0.05 then return true end
-	local store = shared.__kobaltPassThrough
-	local pass = store and store.original
-	local ignore = shiftParams.FilterDescendantsInstances
-	local params = RaycastParams.new()
-	params.FilterType = Enum.RaycastFilterType.Exclude
-	for _ = 1, 8 do
-		params.FilterDescendantsInstances = ignore
-		local hit = workspace:Raycast(from, to - from, params)
-		if not hit then return true end
-		local passes = collectionService:HasTag(hit.Instance, 'Glass')
-		if not passes and pass then
-			local ok, value = pcall(pass, hit.Instance)
-			passes = ok and value
-		end
-		if not passes then return false end
-		ignore[#ignore + 1] = hit.Instance
-	end
-	return false
-end
 
 -- Walks the shot the way both simulations do: Ballistics.position in short time slices from the
 -- origin along the solved direction, each slice tested as a segment. A straight line from the
@@ -1478,6 +1477,8 @@ local function installWeaponHooks()
 		if not (SilentAim.Enabled and shot and type(payload) == 'table') then return end
 		-- A solve whose shot never reached the remote; do not attach it to someone else's.
 		if os.clock() - shot.at > 0.5 then return end
+		-- The target can die or despawn between the solve and the send; do not claim on a corpse.
+		if not (shot.part.Parent and eligible(shot.entity)) then return end
 
 		local origin = typeof(payload.origin) == 'Vector3' and payload.origin or shot.origin
 		local target = shot.point
@@ -1520,7 +1521,14 @@ local function installWeaponHooks()
 			}
 		end
 
-		if ForceHit.Enabled and shot.part.Parent then
+		-- A claim needs a shotId to key on, and only goes out when the real geometry lets the bullet
+		-- arrive (or Wallbang is deliberately asking the server to arbitrate a through-wall hit).
+		-- Otherwise the client's own walk is left to report what it actually hit.
+		local claimable = payload.shotId ~= nil and shot.part.Parent
+		if claimable and not Wallbang.Enabled then
+			claimable = pointReachable(origin, shot.entity, shot.part, shot.frac, shot.stats)
+		end
+		if ForceHit.Enabled and claimable then
 			-- The real aim point, inside the part's true bounds, so an expanded hitbox never moves it.
 			local claimPoint = pointOn(shot.entity, shot.part, shot.frac)
 			local distance = (claimPoint - origin).Magnitude
