@@ -812,12 +812,13 @@ do
 local relocated = game:GetService('ReplicatedStorage').RELOCATED_MODULES.Systems
 local weaponPackage = relocated.Gameplay.WeaponSystem.SystemPackage
 
-local weaponService, cameraService, hitbox, ballisticsFx
+local weaponService, cameraService, hitbox, ballisticsFx, vehicleService
 pcall(function() weaponService = require(weaponPackage.WeaponClientService) end)
 pcall(function() cameraService = require(relocated.Presentation.CameraSystem.SystemPackage.CameraClientService) end)
 pcall(function() hitbox = require(weaponPackage.Hitbox) end)
 -- Same module object fireOne uses; only its excludeList is read.
 pcall(function() ballisticsFx = require(weaponPackage.BallisticsFx) end)
+pcall(function() vehicleService = require(relocated.Gameplay.VehicleSystem.SystemPackage.VehicleClientService) end)
 
 local ballistics = kobalt.ballistics
 
@@ -942,7 +943,14 @@ local function bulletExclude()
 	if excludeCache and now - excludeAt < 0.25 then return excludeCache end
 	local list
 	if ballisticsFx and ballisticsFx.excludeList then
-		local ok, value = pcall(ballisticsFx.excludeList, nil)
+		-- Driving or riding: the game adds your vehicle to the list, so the shot leaves through it.
+		local vehicle
+		local char = lplr.Character
+		if vehicleService and char and char:GetAttribute('InVehicle') == true then
+			local okV, found = pcall(vehicleService.getVehicle)
+			vehicle = okV and found or nil
+		end
+		local ok, value = pcall(ballisticsFx.excludeList, vehicle)
 		if ok and type(value) == 'table' then list = value end
 	end
 	if not list then
@@ -1087,6 +1095,8 @@ local function eligible(ent)
 	if ent.Alive == false then return false end
 	local humanoid = ent.Humanoid
 	if humanoid and humanoid.Health <= 0 then return false end
+	-- Hitbox.passThrough lets bullets through an Eliminated character, so there is nothing to hit.
+	if ent.Character:GetAttribute('Eliminated') == true then return false end
 	if ent.NPC and not Target.NPCs.Enabled then return false end
 	if ent.Player and not Target.Players.Enabled then return false end
 	return isEnemy(ent)
@@ -1589,6 +1599,16 @@ local function installWeaponHooks()
 		if not (shot.part.Parent and eligible(shot.entity)) then return end
 
 		local origin = typeof(payload.origin) == 'Vector3' and payload.origin or shot.origin
+		-- The direction was solved from a mirror of the game's origin. If the real one differs (muzzle
+		-- animation, a different camera frame), lead and drop are solved from the wrong point; redo
+		-- them from what is actually being sent.
+		if (origin - shot.origin).Magnitude > 0.05 then
+			local dir, point = solveDirection(origin, shot.part, shot.frac, shot.entity, shot.stats)
+			if dir then
+				payload.dir = dir
+				shot.point = point or shot.point
+			end
+		end
 		local target = shot.point
 		local shiftedFrom
 
