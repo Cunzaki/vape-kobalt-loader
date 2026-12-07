@@ -782,7 +782,6 @@ applyAll()
 end
 
 -- ===== Combat/SilentAim.lua =====
-do
 --[[
 	SilentAim.
 
@@ -821,7 +820,7 @@ local ballistics = kobalt.ballistics
 
 local FALLBACK_SPEED = 2222
 local SilentAim, Target, Range, MaxAngle, HitChance, Wallbang, AimPart, VisibleOnly
-local Priority, Sticky, ForceHit, OriginShift, ShiftDistance, ShiftOrder, ShiftTracer
+local Priority, Sticky, OriginShift, ShiftDistance, ShiftOrder, ShiftTracer
 local FovCircle, FovColor, FollowMouse, StatusText, Marker, MarkerColor, Snapline, Debug
 
 local currentTarget, currentPoint, currentDist
@@ -897,7 +896,9 @@ shiftParams.FilterType = Enum.RaycastFilterType.Exclude
 -- the shot will actually do. `ignore` defaults to the origin scan's filter list.
 local collectionService = game:GetService('CollectionService')
 
-local function segmentClear(from, to, ignore)
+-- `solid` stops at anything the game would physically stop a player on, ignoring the passThrough
+-- list a bullet uses. `point` is where on the part to look; the part's own position when omitted.
+local function segmentClear(from, to, ignore, solid)
 	local offset = to - from
 	if offset.Magnitude < 0.05 then return true end
 	local store = shared.__kobaltPassThrough
@@ -905,12 +906,13 @@ local function segmentClear(from, to, ignore)
 	local list = table.clone(ignore or shiftParams.FilterDescendantsInstances)
 	local params = RaycastParams.new()
 	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.RespectCanCollide = true
 	for _ = 1, 8 do
 		params.FilterDescendantsInstances = list
 		local hit = workspace:Raycast(from, to - from, params)
 		if not hit then return true end
-		local passes = collectionService:HasTag(hit.Instance, 'Glass')
-		if not passes and pass then
+		local passes = not solid and collectionService:HasTag(hit.Instance, 'Glass')
+		if not passes and not solid and pass then
 			local ok, value = pcall(pass, hit.Instance)
 			passes = ok and value
 		end
@@ -1274,7 +1276,7 @@ local function aimSolve(camDir)
 	return dir
 end
 
--- ── Origin shift and force hit ───────────────────────────────────────────────
+-- ── Origin shift ────────────────────────────────────────────────────────────
 --
 -- The server re-simulates the shot from the origin and direction WeaponFire carries, then checks
 -- the WeaponHit claim against that simulation. Two things follow.
@@ -1285,31 +1287,15 @@ end
 -- but the claim still has to intersect geometry the server validates, and nothing here can see
 -- whether it also sanity-checks the origin against your replicated position. Off by default.
 --
--- Force hit sends the WeaponHit claim directly instead of waiting for the client's own bullet
--- walk to arrive. The walk is what Wallbang was patching around, and it can still miss a target
--- the shot was aimed at -- through a pass-through surface, a streamed-out limb, a target that
--- moved between the solve and the step. Claiming it outright removes that whole failure path.
---
--- The client's own claim for the same shot is dropped, because two claims on one shotId is a
--- contradiction the server can see and nothing legitimate would produce.
+-- There is no Force Hit. Sending WeaponHit yourself needs a fly time and hit normal that match the
+-- server's replay of the origin/direction it was sent; a hand-built claim that disagrees is exactly
+-- the contradiction that gets a shot rejected. Whatever the client's own bullet walk reports is
+-- already consistent with what the server saw, so that is what goes out.
 
 local net
 pcall(function()
 	net = require(game:GetService('ReplicatedStorage').RELOCATED_MODULES.Utilities.Net)
 end)
-
-local forcedShots = {}
-local forcedOrder = {}
-
-local function rememberForced(shotId)
-	forcedShots[shotId] = true
-	forcedOrder[#forcedOrder + 1] = shotId
-	-- shotId only ever climbs; keep the window small so the table cannot grow for a whole match.
-	if #forcedOrder > 64 then
-		local oldest = table.remove(forcedOrder, 1)
-		forcedShots[oldest] = nil
-	end
-end
 
 local function flightTime(stats, distance)
 	local v0 = (stats and type(stats.v0) == 'number' and stats.v0 > 1) and stats.v0 or FALLBACK_SPEED
@@ -1351,6 +1337,20 @@ local function shiftIgnore(ent, part)
 	shiftParams.FilterDescendantsInstances = {lplr.Character, part.Parent, workspace.CurrentCamera, workspace:FindFirstChild('__vapeTracers')}
 end
 
+-- The HRP test asks a different question from every other ray in this file: can you physically
+-- stand at this point, not can a bullet fly from it. It must NOT filter your own character -- the
+-- character is what owns HRP -- otherwise the ray starts inside a part the filter covers and the
+-- wall behind you is free to pass. Kept separate from shiftParams for that reason.
+local reachParams = RaycastParams.new()
+reachParams.FilterType = Enum.RaycastFilterType.Exclude
+reachParams.RespectCanCollide = true
+
+local function reachableFromRoot(root, point, part)
+	reachParams.FilterDescendantsInstances = {part.Parent, workspace.CurrentCamera,
+		workspace:FindFirstChild('__vapeTracers')}
+	return segmentClear(root.Position, point, reachParams.FilterDescendantsInstances, true)
+end
+
 -- Whether a shot leaving `origin` along its solved arc reaches the aim point unobstructed.
 local function pointReachable(origin, ent, part, frac, stats)
 	shiftIgnore(ent, part)
@@ -1363,9 +1363,10 @@ local shiftCache = setmetatable({}, {__mode = 'k'})
 
 -- Searches points within Shift Distance of your HumanoidRootPart for one whose arc to the aim
 -- point is clear and which you could physically have reached: the line HRP -> point must be clear
--- too. "Closest To Me" tries the smallest move first so the claimed origin strays as little as it
--- can from where you are; "Closest To Target" tries the point nearest the target first. The last
--- offset that worked for this enemy is tried before anything else.
+-- too, counting the ground and walls you stand among (see reachableFromRoot), not just the parts a
+-- bullet passes through. "Closest To Me" tries the smallest move first so the claimed origin
+-- strays as little as it can from where you are; "Closest To Target" tries the point nearest the
+-- target first. The last offset that worked for this enemy is tried before anything else.
 local function findShiftOrigin(ent, part, frac, stats)
 	local char = lplr.Character
 	local root = char and char:FindFirstChild('HumanoidRootPart')
@@ -1410,7 +1411,7 @@ local function findShiftOrigin(ent, part, frac, stats)
 
 	for _, point in points do
 		shiftIgnore(ent, part)
-		if segmentClear(base, point) and segmentClear(point, target) and pointReachable(point, ent, part, frac, stats) then
+		if reachableFromRoot(base, point, part) and segmentClear(point, target) and pointReachable(point, ent, part, frac, stats) then
 			shiftCache[ent] = {offset = point - base, at = os.clock()}
 			return point, (point - base).Magnitude
 		end
@@ -1453,13 +1454,10 @@ local function installWeaponHooks()
 	local okHit, hitRemote = pcall(net.event, 'WeaponHit')
 	if not (okFire and fireRemote and okHit and hitRemote) then return end
 
-	-- The client's own claim for a shot we already claimed. Two claims on one shotId is a
-	-- contradiction nothing legitimate produces, so drop it rather than let both through.
+	-- The game's own claim for a shot on an expanded hitbox lands on the inflated surface, which is
+	-- outside the part the server checks. Pull it back inside the real box.
 	kobalt.remoteFilters[hitRemote] = function(_, payload)
 		if type(payload) ~= 'table' then return end
-		if forcedShots[payload.shotId] then return false end
-		-- The game's own claim on an expanded hitbox lands on the inflated surface, which is outside
-		-- the part the server checks. Pull it back inside the real box.
 		local part = payload.part
 		if typeof(part) == 'Instance' and part:IsA('BasePart') and typeof(payload.hitPos) == 'Vector3' then
 			local ent = entitylib.getEntity(part.Parent)
@@ -1511,7 +1509,7 @@ local function installWeaponHooks()
 		-- tracer from the real muzzle along the unshifted path, which stops at the first wall,
 		-- so without this a shift that landed looks exactly like a miss. BulletTracers reads the
 		-- hint at the tracer call that follows this send in fireOne.
-		if typeof(target) == 'Vector3' and (shiftedFrom or ForceHit.Enabled or Wallbang.Enabled) then
+		if typeof(target) == 'Vector3' and (shiftedFrom or Wallbang.Enabled) then
 			-- One tracer per shot: the shifted segment replaces the normal one instead of adding to it.
 			kobalt.tracerHint = {
 				to = target,
@@ -1519,36 +1517,6 @@ local function installWeaponHooks()
 				orange = shiftedFrom ~= nil and ShiftTracer.Enabled,
 				at = os.clock()
 			}
-		end
-
-		-- A claim needs a shotId to key on, and only goes out when the real geometry lets the bullet
-		-- arrive (or Wallbang is deliberately asking the server to arbitrate a through-wall hit).
-		-- Otherwise the client's own walk is left to report what it actually hit.
-		local claimable = payload.shotId ~= nil and shot.part.Parent
-		if claimable and not Wallbang.Enabled then
-			claimable = pointReachable(origin, shot.entity, shot.part, shot.frac, shot.stats)
-		end
-		if ForceHit.Enabled and claimable then
-			-- The real aim point, inside the part's true bounds, so an expanded hitbox never moves it.
-			local claimPoint = pointOn(shot.entity, shot.part, shot.frac)
-			local distance = (claimPoint - origin).Magnitude
-			rememberForced(payload.shotId)
-			-- Queued, not sent inline: this runs inside the FireServer hook, so the claim has to
-			-- leave after the shot it belongs to.
-			task.defer(function()
-				kobalt.fireServer(hitRemote, {
-					shotId = payload.shotId,
-					part = shot.part,
-					hitPos = claimPoint,
-					hitNormal = (origin - claimPoint).Unit,
-					fly = flightTime(shot.stats, distance),
-					pellet = 1
-				})
-			end)
-			if Debug.Enabled then
-				print(('[KOBALT] forced hit on %s, shot %s, %.0f studs'):format(
-					shot.part.Name, tostring(payload.shotId), distance))
-			end
 		end
 	end
 end
@@ -2022,11 +1990,6 @@ Sticky = SilentAim:CreateSlider({
 	Suffix = 's',
 	Tooltip = 'Holds the current target this long after someone else becomes the better pick'
 })
-ForceHit = SilentAim:CreateToggle({
-	Name = 'Force Hit',
-	Default = true,
-	Tooltip = 'Sends the hit claim directly instead of waiting for the client bullet walk to arrive'
-})
 OriginShift = SilentAim:CreateToggle({
 	Name = 'Origin Shift',
 	Tooltip = 'Fires from the best point within Shift Distance of you that has no wall between you and the target. Falls back to Wallbang when none is clear'
@@ -2120,10 +2083,7 @@ installWeaponHooks()
 optionsReady = true
 setWallbang(SilentAim.Enabled and Wallbang.Enabled)
 syncDrawings()
-end
-
 -- ===== Combat/BulletTracers.lua =====
-do
 -- Bullet tracers, drawn from the shot the game actually fired.
 --
 -- This used to wrap workspace.__namecall and watch for the long camera raycast. That ray is only
@@ -2259,7 +2219,7 @@ local function drawShot(origin, direction, endPos, orange)
 	local gw = (GlowWidth.Value or 8) / 100
 	local ft = (FadeTime.Value or 4) / 10
 
-	-- SilentAim knows where the hit claim lands (force hit, wallbang, origin shift), which a
+	-- SilentAim knows where the shot was actually solved to (origin shift, wallbang), which a
 	-- raycast from the muzzle cannot see past the first wall.
 	if endPos then
 		if orange then
@@ -2304,8 +2264,6 @@ if fx then
 else
 	vape:CreateNotification('Bullet Tracers', 'BallisticsFx unavailable, tracers inactive', 10, 'alert')
 end
-end
-
 -- ===== Combat/HitConfirm.lua =====
 do
 -- Hit confirmation flash: draws a brief crosshair burst whenever a hit registers.
