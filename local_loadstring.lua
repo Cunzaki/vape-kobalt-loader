@@ -476,6 +476,11 @@ do
 		kobalt.aimSolve = nil
 		kobalt.noSpread = false
 		kobalt.noDrop = false
+		-- SilentAim solves bullet drop itself, from the same Ballistics the server replays. A drop-free
+		-- client simulation under it would aim high and claim hits the server's arc never makes, so
+		-- No Drop yields while an aim redirect is active.
+		kobalt.aimActive = false
+		local function dropOff() return alive() and kobalt.noDrop and not kobalt.aimActive end
 
 		local pending
 
@@ -487,7 +492,7 @@ do
 			end
 			-- A redirect already solves drop for the real distance, so the zeroing tilt would
 			-- double-count it; No Drop removes gravity outright.
-			if pending or (alive() and kobalt.noDrop) then return dir end
+			if pending or dropOff() then return dir end
 			return store.elevate(dir, angle)
 		end
 
@@ -500,7 +505,7 @@ do
 		end
 
 		ballistics.position = function(origin, dir, v0, drag, t)
-			if not (alive() and kobalt.noDrop) then
+			if not dropOff() then
 				return store.position(origin, dir, v0, drag, t)
 			end
 			local drop = store.position(origin, Vector3.zero, v0, drag, t) - origin
@@ -598,10 +603,23 @@ if CameraService and not store.camera then
 	store.camera = {addRecoil = CameraService.addRecoil, kick = CameraService.kick, shake = CameraService.shake}
 end
 local cameraOriginal = store.camera or {}
+-- Movement spread multipliers live in one config table that the weapon service reads on every shot.
+-- The pristine copy is kept in shared so a reload cannot snapshot an already-edited table.
+local WeaponConfig
+pcall(function() WeaponConfig = require(relocated.Gameplay.WeaponSystem.SystemPackage.WeaponConfig) end)
+local moveSaved = shared.__kobaltMoveSpread
+if not moveSaved and WeaponConfig and type(WeaponConfig.MoveSpread) == 'table' then
+	moveSaved = table.clone(WeaponConfig.MoveSpread)
+	shared.__kobaltMoveSpread = moveSaved
+end
+-- Penalties only. Crouch and Prone are bonuses, and ADSMoveScale / VehicleRecoil are not spread.
+local MOVE_PENALTIES = {'Walk', 'Run', 'Jump', 'VehicleSpread'}
+
 local STAT_KEYS = {'recoil', 'aimPunch', 'v0', 'drag', 'sway', 'equipTime', 'adsTime', 'tbs', 'tbsByMode'}
 local savedStats = {}
-local flags = {spread = false, recoil = false, drop = false, flinch = false, instant = false, sway = false, equip = false, ads = false, rate = 1, bloom = false}
+local flags = {spread = false, recoil = false, drop = false, flinch = false, instant = false, sway = false, equip = false, ads = false, rate = 1, bloom = false, moveSpread = false}
 local ready = false
+local NoMoveSpread
 local GunMods, NoSpread, NoRecoil, NoDrop, NoFlinch, NoSway, InstantEquip, InstantADS, InstantBullet, FireRate, NoBloom, Zeroing
 
 -- Also used for Zeroing slider
@@ -702,6 +720,13 @@ local function applyFunctions()
 	-- aim redirect, which shares the same chokepoint.
 	kobalt.noSpread = flags.spread
 	kobalt.noDrop = flags.drop
+	if moveSaved and WeaponConfig then
+		for _, key in MOVE_PENALTIES do
+			if moveSaved[key] ~= nil then
+				WeaponConfig.MoveSpread[key] = flags.moveSpread and 1 or moveSaved[key]
+			end
+		end
+	end
 	if CameraService then
 		CameraService.addRecoil = flags.recoil and noop or cameraOriginal.addRecoil
 		CameraService.kick = flags.recoil and noop or cameraOriginal.kick
@@ -722,7 +747,8 @@ local function applyAll()
 		equip = on and InstantEquip.Enabled or false,
 		ads = on and InstantADS.Enabled or false,
 		rate = on and FireRate.Value or 1,
-		bloom = on and NoBloom.Enabled or false
+		bloom = on and NoBloom.Enabled or false,
+		moveSpread = on and NoMoveSpread.Enabled or false
 	}
 	applyFunctions()
 	-- A weapon equipped before we loaded never went through our get() wrapper, so patch it directly.
@@ -764,6 +790,11 @@ NoBloom = GunMods:CreateToggle({
 	Function = applyAll,
 	Tooltip = 'Prevents spread from growing during sustained fire'
 })
+NoMoveSpread = GunMods:CreateToggle({
+	Name = 'No Move Spread',
+	Function = applyAll,
+	Tooltip = 'Walking, running, jumping and vehicles stop widening spread. Crouch and prone bonuses stay'
+})
 Zeroing = GunMods:CreateSlider({
 	Name = 'Zeroing',
 	Min = 25,
@@ -777,6 +808,15 @@ Zeroing = GunMods:CreateSlider({
 		end
 	end
 })
+-- The config table outlives this script, so leaving it edited after unload would keep the
+-- movement spread mod on with no toggle to turn it off.
+vape:Clean(function()
+	if moveSaved and WeaponConfig then
+		for _, key in MOVE_PENALTIES do
+			if moveSaved[key] ~= nil then WeaponConfig.MoveSpread[key] = moveSaved[key] end
+		end
+	end
+end)
 ready = true
 applyAll()
 end
@@ -1262,7 +1302,7 @@ local function solveDirection(origin, part, frac, ent, stats)
 	end
 
 	-- No Drop zeroes gravity in the simulation, so compensating for it would miss high.
-	if ballistics and ballistics.aimDir and not kobalt.noDrop then
+	if ballistics and ballistics.aimDir then
 		local ok, dir = pcall(ballistics.aimDir, origin, point, v0, drag)
 		if ok and typeof(dir) == 'Vector3' and dir.Magnitude > 0.0001 then
 			return dir.Unit, point
@@ -2123,6 +2163,7 @@ end
 SilentAim = vape.Categories.Combat:CreateModule({
 	Name = 'SilentAim',
 	Function = function(callback)
+		kobalt.aimActive = callback and true or false
 		setWallbang(callback and Wallbang and Wallbang.Enabled)
 		if not callback then
 			currentTarget, currentPoint = nil, nil
@@ -2269,6 +2310,7 @@ end
 
 vape:Clean(function()
 	kobalt.aimSolve = nil
+	kobalt.aimActive = false
 	wallbangActive = false
 	pendingShot = nil
 	removeDrawings()
@@ -2454,7 +2496,7 @@ if fx then
 		hint = hint and os.clock() - hint.at < 0.25 and hint or nil
 		local now = os.clock()
 		-- fireOne calls this once per pellet from the same muzzle in the same instant; draw one.
-		if alive() and BulletTracers.Enabled and now - lastDraw > 0.05 then
+		if alive() and BulletTracers.Enabled and now - lastDraw > 0.02 then
 			lastDraw = now
 			task.spawn(drawShot, hint and hint.from or origin, direction, hint and hint.to, hint and hint.orange)
 		end
