@@ -1463,7 +1463,7 @@ reachParams.RespectCanCollide = true
 local function reachableFromRoot(root, point, part)
 	reachParams.FilterDescendantsInstances = {part.Parent, workspace.CurrentCamera,
 		workspace:FindFirstChild('__vapeTracers')}
-	return segmentClear(root.Position, point, reachParams.FilterDescendantsInstances, true)
+	return segmentClear(root, point, reachParams.FilterDescendantsInstances, true)
 end
 
 -- Whether a shot leaving `origin` along its solved arc reaches the aim point unobstructed.
