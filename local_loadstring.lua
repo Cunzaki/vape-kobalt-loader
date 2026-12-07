@@ -812,10 +812,12 @@ do
 local relocated = game:GetService('ReplicatedStorage').RELOCATED_MODULES.Systems
 local weaponPackage = relocated.Gameplay.WeaponSystem.SystemPackage
 
-local weaponService, cameraService, hitbox
+local weaponService, cameraService, hitbox, ballisticsFx
 pcall(function() weaponService = require(weaponPackage.WeaponClientService) end)
 pcall(function() cameraService = require(relocated.Presentation.CameraSystem.SystemPackage.CameraClientService) end)
 pcall(function() hitbox = require(weaponPackage.Hitbox) end)
+-- Same module object fireOne uses; only its excludeList is read.
+pcall(function() ballisticsFx = require(weaponPackage.BallisticsFx) end)
 
 local ballistics = kobalt.ballistics
 
@@ -825,6 +827,8 @@ local Priority, Sticky, OriginShift, ShiftDistance, ShiftOrder, ShiftTracer
 local FovCircle, FovColor, FollowMouse, StatusText, Marker, MarkerColor, Snapline, Debug
 
 local currentTarget, currentPoint, currentDist
+-- Wallbang's pass-through only applies to a shot that could not be resolved any other way.
+local wallbangUntil = 0
 local lockedTarget, lockedUntil = nil, 0
 local rollUntil, rollPass = 0, false
 
@@ -926,11 +930,36 @@ local function segmentClear(from, to, ignore, solid)
 	return false
 end
 
--- A table constructor with a nil in it (no character yet, no tracer folder) leaves holes, which
--- RaycastParams rejects. Build the list from what exists.
+-- What the game's own bullet walk ignores. stepSegment casts against BallisticsFx.excludeList: its
+-- effects folder, Loot, Projectiles, the camera, your character, your vehicle, and every ghost part
+-- (Hitbox.addGhosts: HumanoidRootPart, WallHull, SpaceRing). Testing against anything else calls a
+-- line blocked by something the real bullet flies straight through. The list is rebuilt by the
+-- game on a 0.25 s ghost cache, so it is held for a short time here rather than per ray.
+local excludeCache, excludeAt = nil, 0
+
+local function bulletExclude()
+	local now = os.clock()
+	if excludeCache and now - excludeAt < 0.25 then return excludeCache end
+	local list
+	if ballisticsFx and ballisticsFx.excludeList then
+		local ok, value = pcall(ballisticsFx.excludeList, nil)
+		if ok and type(value) == 'table' then list = value end
+	end
+	if not list then
+		list = {}
+		for _, inst in {lplr.Character, workspace.CurrentCamera, workspace:FindFirstChild('Loot'), workspace:FindFirstChild('Projectiles')} do
+			list[#list + 1] = inst
+		end
+	end
+	excludeCache, excludeAt = list, now
+	return list
+end
+
+-- The bullet exclusions plus the target's own body (a line is judged up to the target, and the
+-- aim point sits inside it) and our tracer parts. Built without nils, which RaycastParams rejects.
 local function ignoreList(part)
-	local list = {}
-	for _, inst in {lplr.Character, part.Parent, workspace.CurrentCamera, workspace:FindFirstChild('__vapeTracers')} do
+	local list = table.clone(bulletExclude())
+	for _, inst in {part.Parent, workspace:FindFirstChild('__vapeTracers')} do
 		list[#list + 1] = inst
 	end
 	return list
@@ -1071,7 +1100,13 @@ local function candidates(origin, aimDir)
 	local range = Range.Value
 	local needVision = VisibleOnly.Enabled and not Wallbang.Enabled
 	local found = {}
-	local stats = AimPart.Value == 'Auto' and weaponStats() or nil
+	local stats = weaponStats()
+	-- The bullet despawns at the weapon's own range, so nothing past it is a target however far the
+	-- Range slider reaches.
+	if stats and type(stats.range) == 'number' and stats.range > 0 then
+		range = math.min(range, stats.range)
+	end
+	if AimPart.Value ~= 'Auto' then stats = nil end
 
 	for _, ent in entitylib.List do
 		if not eligible(ent) then continue end
@@ -1327,11 +1362,23 @@ end
 -- Walks the shot the way both simulations do: Ballistics.position in short time slices from the
 -- origin along the solved direction, each slice tested as a segment. A straight line from the
 -- origin to the target ignores drop, so at range it calls an arc clear that clips a ledge.
-local ARC_SLICE = 0.05
+local ARC_SLICE = (ballistics and type(ballistics.MAX_SEG) == 'number' and ballistics.MAX_SEG > 0) and ballistics.MAX_SEG or 0.05
 -- Slices are spread evenly over the whole flight rather than stepping a fixed 0.05 s and giving up
 -- after N, so a long shot is judged end to end and a short one is not over-sampled. Bounded because
 -- v0/drag come from the weapon stats table and this runs inside the FireServer hook.
 local ARC_MIN_STEPS, ARC_MAX_STEPS = 4, 20
+
+-- The game despawns a bullet at maxT = min(timeFor(v0, drag, stats.range), 4) (fireOne:1535). A point
+-- that takes longer than that to reach is out of range for the shot no matter what is in the way.
+local function maxFlight(stats, v0, drag)
+	local range = stats and type(stats.range) == 'number' and stats.range or nil
+	local limit = 3
+	if range and ballistics and ballistics.timeFor then
+		local ok, value = pcall(ballistics.timeFor, v0, drag, range)
+		if ok and type(value) == 'number' then limit = value end
+	end
+	return math.min(limit, 4)
+end
 
 local function arcClear(origin, dir, stats, distance)
 	if not (ballistics and ballistics.position) then return true end
@@ -1339,6 +1386,7 @@ local function arcClear(origin, dir, stats, distance)
 	local drag = (stats and type(stats.drag) == 'number') and stats.drag or 0
 	local total = flightTime(stats, distance)
 	if type(total) ~= 'number' or total ~= total or total <= 0 then return true end
+	if total > maxFlight(stats, v0, drag) + 1e-3 then return false end
 	local steps = math.clamp(math.ceil(total / ARC_SLICE), ARC_MIN_STEPS, ARC_MAX_STEPS)
 	local previous = origin
 	for step = 1, steps do
@@ -1565,7 +1613,12 @@ local function installWeaponHooks()
 				target = point or target
 				shot.point = target
 			end
-			-- Nothing reachable within range: the shot keeps its real origin and Wallbang handles it.
+			-- Nothing reachable: the shot keeps its real origin. The game's bullet walk stops at the first
+			-- solid, so this is where Wallbang's pass-through is armed -- for this one shot only, never for
+			-- a shot that already has a clear line.
+			if not newOrigin and Wallbang.Enabled then
+				wallbangUntil = os.clock() + math.min(flightTime(shot.stats, (target - origin).Magnitude) + 0.4, 4.5)
+			end
 		end
 
 		-- The rewrite above only changes what the server is told. The client still draws its
@@ -1609,7 +1662,7 @@ if hitbox then
 	end
 	realPassThrough = store.original
 	hitbox.passThrough = function(part)
-		if not (wallbangActive and alive()) then return realPassThrough(part) end
+		if not (wallbangActive and alive() and os.clock() < wallbangUntil) then return realPassThrough(part) end
 		if realPassThrough(part) then return true end
 		if typeof(part) ~= 'Instance' or not part:IsA('BasePart') then return false end
 		local vehicles = workspace:FindFirstChild('Vehicles')
@@ -2093,7 +2146,7 @@ Wallbang = SilentAim:CreateToggle({
 	Function = function(callback)
 		setWallbang(SilentAim.Enabled and callback)
 	end,
-	Tooltip = 'Stops the client discarding a shot that crossed a wall; only enemy bodies block it'
+	Tooltip = 'Last resort: when no zone or origin gives a clear line, that one shot ignores walls on the client. The server replays the shot itself and may still reject a through-wall hit'
 })
 VisibleOnly = SilentAim:CreateToggle({
 	Name = 'Visible Only',
