@@ -1681,19 +1681,22 @@ local function installWeaponHooks()
 			end
 		end
 
-		-- The rewrite above only changes what the server is told. The client still draws its
-		-- tracer from the real muzzle along the unshifted path, which stops at the first wall,
-		-- so without this a shift that landed looks exactly like a miss. BulletTracers reads the
-		-- hint at the tracer call that follows this send in fireOne.
-		if typeof(target) == 'Vector3' and (shiftedFrom or Wallbang.Enabled) then
-			-- One tracer per shot: the shifted segment replaces the normal one instead of adding to it.
+		-- The rewrite above only changes what the server is told. The client still draws its tracer
+		-- from the muzzle along the path the game built, so a shifted origin or a Wallbang shot would
+		-- look like a miss. BulletTracers reads this at the tracer call that follows this send in
+		-- fireOne and flies the origin and direction that were actually sent, piercing cover only when
+		-- Wallbang was armed for this shot.
+		if typeof(payload.dir) == 'Vector3' then
 			kobalt.tracerHint = {
-				to = target,
-				from = shiftedFrom,
+				origin = origin,
+				dir = payload.dir,
+				wallbang = Wallbang.Enabled and os.clock() < wallbangUntil,
 				orange = shiftedFrom ~= nil and ShiftTracer.Enabled,
 				at = os.clock()
 			}
 		end
+		-- For hit effects, when the tracer's own endpoint is not the target (blocked, pierced).
+		kobalt.lastShotTarget = {entity = shot.entity, point = target, at = os.clock()}
 	end
 end
 
@@ -2325,16 +2328,29 @@ end
 
 -- ===== Combat/BulletTracers.lua =====
 do
--- Bullet tracers, drawn from the shot the game actually fired.
+-- Bullet tracers that fly the bullet's real arc in real time.
 --
--- This used to wrap workspace.__namecall and watch for the long camera raycast. That ray is only
--- built to pick a muzzle direction in third person (WeaponClientService:1363) and never runs in
--- first person, so tracers were missing exactly when you were aiming down sights. BallisticsFx
--- .tracer is called once per shot from fireOne:1517 with the real muzzle origin and the final
--- direction, after spread and after SilentAim's redirect, so it sees every shot and the true path.
+-- BallisticsFx.tracer is called once per pellet from fireOne with the muzzle position, the final
+-- direction (after spread and SilentAim's redirect) and the weapon's real v0 and drag. Those are the
+-- same inputs the game's own bullet walk uses, so the arc is rebuilt with Ballistics.position and
+-- walked in the same 0.05 s slices stepSegment uses: it drops the way the bullet drops, ends where
+-- the bullet ends (first solid, glass and ghost parts passed), and the streak travels at the bullet's
+-- speed rather than appearing whole. Hooking this rather than a raycast means first person works,
+-- because the camera ray the old version watched never runs there (WeaponClientService:1363).
+
+local ballistics = kobalt.ballistics
+local runService = cloneref(game:GetService('RunService'))
+local collectionService = game:GetService('CollectionService')
+
+local BulletTracers, TracerColor, CoreWidth, GlowWidth, FadeTime, MissTracers, RealTime, TravelSpeed
+
+local fx, weaponService
+-- No cloneref: these are hooked, so they must be the module objects fireOne calls.
+local weaponPackage = game:GetService('ReplicatedStorage').RELOCATED_MODULES.Systems.Gameplay.WeaponSystem.SystemPackage
+pcall(function() fx = require(weaponPackage.BallisticsFx) end)
+pcall(function() weaponService = require(weaponPackage.WeaponClientService) end)
 
 local tracerFolder
-
 local function ensureFolder()
 	if tracerFolder and tracerFolder.Parent then return tracerFolder end
 	tracerFolder = workspace:FindFirstChild('__vapeTracers') or Instance.new('Folder')
@@ -2343,84 +2359,260 @@ local function ensureFolder()
 	return tracerFolder
 end
 
-local function spawnTracer(origin, hitPos, color, coreWidth, glowWidth, fadeTime)
-	local folder = ensureFolder()
-	local dir = hitPos - origin
-	local dist = dir.Magnitude
-	if dist < 1 then return end
-	local mid = origin + dir / 2
-	local cf = CFrame.new(mid, hitPos)
+-- ── Segments ─────────────────────────────────────────────────────────────────
+-- One manager fades every live segment, instead of a thread per segment.
 
-	-- Core: thin bright line
-	local core = Instance.new('Part')
-	core.Name = 'TracerCore'
-	core.Size = Vector3.new(coreWidth, coreWidth, dist)
-	core.CFrame = cf
-	core.Material = Enum.Material.Neon
-	core.Color = color
-	core.Transparency = 0
-	core.Anchored = true
-	core.CanCollide = false
-	core.CastShadow = false
-	core.Parent = folder
+local segments = {}
+local MAX_SEGMENTS = 600
+local managerConn
 
-	-- Glow: wider soft halo around the core
-	local glow = Instance.new('Part')
-	glow.Name = 'TracerGlow'
-	glow.Size = Vector3.new(glowWidth, glowWidth, dist)
-	glow.CFrame = cf
-	glow.Material = Enum.Material.Neon
-	glow.Color = color
-	glow.Transparency = 0.55
-	glow.Anchored = true
-	glow.CanCollide = false
-	glow.CastShadow = false
-	glow.Parent = folder
-
-	-- Fade out and clean up
-	task.spawn(function()
-		local start = os.clock()
-		repeat
-			local t = math.clamp((os.clock() - start) / fadeTime, 0, 1)
-			core.Transparency = t
-			glow.Transparency = 0.55 + t * 0.45
-			task.wait()
-		until t >= 1
-		core:Destroy()
-		glow:Destroy()
-	end)
+local function stepSegments()
+	local now = os.clock()
+	for index = #segments, 1, -1 do
+		local seg = segments[index]
+		local t = (now - seg.born) / seg.life
+		if t >= 1 or not seg.core.Parent then
+			seg.core:Destroy()
+			seg.glow:Destroy()
+			table.remove(segments, index)
+		else
+			seg.core.Transparency = t
+			seg.glow.Transparency = 0.55 + t * 0.45
+		end
+	end
 end
 
-local MAX_TRACE = 3000
+local function addSegment(from, to, color, coreWidth, glowWidth, life)
+	local offset = to - from
+	local dist = offset.Magnitude
+	if dist < 0.05 then return end
+	if #segments >= MAX_SEGMENTS then
+		local old = table.remove(segments, 1)
+		old.core:Destroy()
+		old.glow:Destroy()
+	end
+	local folder = ensureFolder()
+	local cf = CFrame.lookAt(from + offset / 2, to)
 
--- SilentAim draws its origin-shift segment with this, whether or not this module is enabled.
-kobalt.spawnTracer = spawnTracer
+	local function part(name, width, transparency)
+		local p = Instance.new('Part')
+		p.Name = name
+		p.Size = Vector3.new(width, width, dist)
+		p.CFrame = cf
+		p.Material = Enum.Material.Neon
+		p.Color = color
+		p.Transparency = transparency
+		p.Anchored = true
+		p.CanCollide = false
+		p.CanQuery = false
+		p.CanTouch = false
+		p.CastShadow = false
+		p.Parent = folder
+		return p
+	end
 
-local BulletTracers, TracerColor, CoreWidth, GlowWidth, FadeTime, MissTracers
+	segments[#segments + 1] = {
+		core = part('TracerCore', coreWidth, 0),
+		glow = part('TracerGlow', glowWidth, 0.55),
+		born = os.clock(),
+		life = life
+	}
+	if not managerConn then
+		managerConn = runService.Heartbeat:Connect(stepSegments)
+	end
+end
 
-local fx
-pcall(function()
-	-- No cloneref: BallisticsFx is hooked, so this must be the same module object fireOne calls.
-	fx = require(game:GetService('ReplicatedStorage').RELOCATED_MODULES.Systems.Gameplay.WeaponSystem.SystemPackage.BallisticsFx)
-end)
+-- ── Flight ───────────────────────────────────────────────────────────────────
 
-local lastDraw = 0
-local traceParams = RaycastParams.new()
-traceParams.FilterType = Enum.RaycastFilterType.Exclude
+local function realPassThrough()
+	local store = shared.__kobaltPassThrough
+	return store and store.original
+end
+
+local function excludeList()
+	local list = {}
+	if fx and fx.excludeList then
+		local ok, value = pcall(fx.excludeList, nil)
+		if ok and type(value) == 'table' then list = table.clone(value) end
+	end
+	if #list == 0 then
+		for _, inst in {lplr.Character, workspace.CurrentCamera, workspace:FindFirstChild('Loot'), workspace:FindFirstChild('Projectiles')} do
+			list[#list + 1] = inst
+		end
+	end
+	list[#list + 1] = ensureFolder()
+	return list
+end
+
+-- How long the game lets a bullet live: min(timeFor(v0, drag, range), 4) (fireOne:1535).
+local function flightLimit(v0, drag)
+	local limit = 3
+	local stats
+	if weaponService then
+		local ok, value = pcall(weaponService.getStats)
+		stats = ok and type(value) == 'table' and value or nil
+	end
+	if stats and type(stats.range) == 'number' and ballistics and ballistics.timeFor then
+		local ok, value = pcall(ballistics.timeFor, v0, drag, stats.range)
+		if ok and type(value) == 'number' then limit = value end
+	end
+	return math.min(limit, 4)
+end
+
+-- Walks the arc the way stepSegment does and returns the time and place the bullet ends.
+-- `pierce` lets the walk run through everything but bodies, for a shot SilentAim armed Wallbang on.
+-- Returns endT, endPos, hitPart (nil when the bullet runs out of range instead of hitting).
+local function walkArc(origin, dir, v0, drag, pierce)
+	local limit = flightLimit(v0, drag)
+	local seg = (type(ballistics.MAX_SEG) == 'number' and ballistics.MAX_SEG > 0) and ballistics.MAX_SEG or 0.05
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	local ignore = excludeList()
+	local pass = realPassThrough()
+
+	local previous, t = origin, 0
+	while t < limit - 1e-4 do
+		local nextT = math.min(t + seg, limit)
+		local target = ballistics.position(origin, dir, v0, drag, nextT)
+		local from = previous
+		for _ = 1, 8 do
+			local offset = target - from
+			if offset.Magnitude < 0.001 then break end
+			params.FilterDescendantsInstances = ignore
+			local hit = workspace:Raycast(from, offset, params)
+			if not hit then break end
+			local inst = hit.Instance
+			local passes = collectionService:HasTag(inst, 'Glass')
+			if not passes and pass then
+				local ok, value = pcall(pass, inst)
+				passes = ok and value
+			end
+			if not passes and pierce then
+				-- Only bodies stop a bullet Wallbang is carrying through cover.
+				local model = inst:FindFirstAncestorOfClass('Model')
+				passes = not (model and entitylib.getEntity(model))
+			end
+			if not passes then
+				local span = (target - previous).Magnitude
+				local frac = span > 0.0001 and math.clamp((hit.Position - previous).Magnitude / span, 0, 1) or 1
+				return t + (nextT - t) * frac, hit.Position, inst
+			end
+			table.insert(ignore, inst)
+			from = hit.Position + offset.Unit * 0.05
+		end
+		previous, t = target, nextT
+	end
+	return limit, ballistics.position(origin, dir, v0, drag, limit), nil
+end
+
+-- What the hit effects read to find where a hit landed. Recorded when the streak arrives.
+kobalt.lastImpact = nil
+
+local function entityOf(part)
+	if not part then return nil end
+	local model = part:FindFirstAncestorOfClass('Model')
+	while model do
+		local ent = entitylib.getEntity(model)
+		if ent then return ent, model end
+		model = model:FindFirstAncestorOfClass('Model')
+	end
+	return nil
+end
+
+local function colour(saturationScale)
+	return Color3.fromHSV(TracerColor.Hue or 0.6, (TracerColor.Sat or 1) * (saturationScale or 1), TracerColor.Value or 1)
+end
+
+local function fly(origin, dir, v0, drag, hint)
+	if not (ballistics and ballistics.position) then return end
+	if typeof(origin) ~= 'Vector3' or typeof(dir) ~= 'Vector3' or dir.Magnitude < 0.0001 then return end
+	dir = dir.Unit
+	v0 = type(v0) == 'number' and v0 > 1 and v0 or 2222
+	drag = type(drag) == 'number' and drag or 0
+
+	local endT, endPos, hitPart = walkArc(origin, dir, v0, drag, hint and hint.wallbang)
+	if not hitPart and not MissTracers.Enabled then return end
+
+	local orange = hint and hint.orange
+	local color = orange and Color3.fromRGB(255, 150, 40) or colour(hitPart and 1 or 0.4)
+	local core = (CoreWidth.Value or 3) / 100 * (hitPart and 1 or 0.5)
+	local glow = (GlowWidth.Value or 8) / 100 * (hitPart and 1 or 0.5)
+	local life = (FadeTime.Value or 4) / 10 * (hitPart and 1 or 0.6)
+	if orange then core, glow, life = 0.06, 0.18, 0.8 end
+
+	local function pointAt(t)
+		if t >= endT then return endPos end
+		return ballistics.position(origin, dir, v0, drag, t)
+	end
+
+	if RealTime.Enabled then
+		local speed = math.max((TravelSpeed.Value or 100) / 100, 0.02)
+		local start = os.clock()
+		local previousPos = origin
+		repeat
+			runService.Heartbeat:Wait()
+			if not alive() then return end
+			local t = math.min((os.clock() - start) * speed, endT)
+			local pos = pointAt(t)
+			addSegment(previousPos, pos, color, core, glow, life)
+			previousPos = pos
+		until t >= endT
+	else
+		-- Whole arc at once, still curved: chunked along the flight rather than one straight line.
+		local chunks = math.clamp(math.ceil(endT / 0.05), 1, 40)
+		local previousPos = origin
+		for index = 1, chunks do
+			local pos = pointAt(endT * index / chunks)
+			addSegment(previousPos, pos, color, core, glow, life)
+			previousPos = pos
+		end
+	end
+
+	if hitPart then
+		local ent, model = entityOf(hitPart)
+		kobalt.lastImpact = {
+			position = endPos,
+			part = hitPart,
+			entity = ent,
+			model = model,
+			at = os.clock()
+		}
+	end
+end
+
+-- ── Module ───────────────────────────────────────────────────────────────────
 
 BulletTracers = vape.Categories.Render:CreateModule({
 	Name = 'Bullet Tracers',
 	Function = function(callback)
-		if not callback and tracerFolder then
-			tracerFolder:ClearAllChildren()
+		if not callback then
+			for _, seg in segments do
+				seg.core:Destroy()
+				seg.glow:Destroy()
+			end
+			table.clear(segments)
 		end
 	end,
 	ExtraText = function() return 'KOBALT' end,
-	Tooltip = 'Renders a glowing 3D tracer for each shot you fire'
+	Tooltip = 'Flies each bullet along its real arc at its real speed, so drop and travel time are visible'
 })
 TracerColor = BulletTracers:CreateColorSlider({
 	Name = 'Tracer Color',
 	Function = function() end
+})
+RealTime = BulletTracers:CreateToggle({
+	Name = 'Real Time',
+	Default = true,
+	Tooltip = 'The streak travels at the bullet speed. Off draws the whole arc at once'
+})
+TravelSpeed = BulletTracers:CreateSlider({
+	Name = 'Travel Speed',
+	Min = 2,
+	Max = 100,
+	Default = 100,
+	Suffix = '%',
+	Darker = true,
+	Tooltip = '100 is true bullet speed. Lower slows the tracer so the drop is easy to watch'
 })
 CoreWidth = BulletTracers:CreateSlider({
 	Name = 'Core Width',
@@ -2444,67 +2636,55 @@ FadeTime = BulletTracers:CreateSlider({
 	Max = 20,
 	Default = 4,
 	Decimal = 10,
-	Suffix = '0ms'
+	Suffix = '0ms',
+	Tooltip = 'How long each part of the streak lingers; longer shows more of the arc'
 })
 MissTracers = BulletTracers:CreateToggle({
 	Name = 'Miss Tracers',
 	Tooltip = 'Show a faint tracer when the shot hits nothing'
 })
 
-local function drawShot(origin, direction, endPos, orange)
-	if typeof(origin) ~= 'Vector3' or typeof(direction) ~= 'Vector3' then return end
-	if direction.Magnitude < 0.0001 then return end
+local lastDraw = 0
 
-	local h, s, v = TracerColor.Hue, TracerColor.Sat, TracerColor.Value
-	local cw = (CoreWidth.Value or 3) / 100
-	local gw = (GlowWidth.Value or 8) / 100
-	local ft = (FadeTime.Value or 4) / 10
-
-	-- SilentAim knows where the shot was actually solved to (origin shift, wallbang), which a
-	-- raycast from the muzzle cannot see past the first wall.
-	if endPos then
-		if orange then
-			spawnTracer(origin, endPos, Color3.fromRGB(255, 150, 40), 0.06, 0.18, 0.8)
-		else
-			spawnTracer(origin, endPos, Color3.fromHSV(h or 0.6, s or 1, v or 1), cw, gw, ft)
-		end
-		return
-	end
-
-	local char = lplr.Character
-	traceParams.FilterDescendantsInstances = {char, tracerFolder, workspace.CurrentCamera}
-	local hit = workspace:Raycast(origin, direction.Unit * MAX_TRACE, traceParams)
-
-	if hit then
-		spawnTracer(origin, hit.Position, Color3.fromHSV(h or 0.6, s or 1, v or 1), cw, gw, ft)
-	elseif MissTracers and MissTracers.Enabled then
-		local missEnd = origin + direction.Unit * MAX_TRACE
-		spawnTracer(origin, missEnd, Color3.fromHSV(h or 0.6, (s or 1) * 0.4, v or 1), cw * 0.5, gw * 0.5, ft * 0.6)
-	end
-end
-
-if fx then
+if fx and ballistics then
 	-- Stock copy is kept across reinjection, since re-requiring hands back the hooked table.
 	local store = shared.__kobaltTracerFx
 	if not store then
 		store = {original = fx.tracer}
 		shared.__kobaltTracerFx = store
 	end
-	fx.tracer = function(origin, direction, ...)
-		-- One hint per shot; fireOne calls tracer up to twice (pellets), both share it.
-		local hint = kobalt.tracerHint
-		hint = hint and os.clock() - hint.at < 0.25 and hint or nil
-		local now = os.clock()
-		-- fireOne calls this once per pellet from the same muzzle in the same instant; draw one.
-		if alive() and BulletTracers.Enabled and now - lastDraw > 0.02 then
-			lastDraw = now
-			task.spawn(drawShot, hint and hint.from or origin, direction, hint and hint.to, hint and hint.orange)
+	fx.tracer = function(origin, direction, v0, drag, ...)
+		if alive() and BulletTracers.Enabled then
+			-- SilentAim knows the origin and direction it actually sent and whether Wallbang is carrying
+			-- the shot, which the muzzle position and unshifted path here cannot say.
+			local hint = kobalt.tracerHint
+			hint = hint and os.clock() - hint.at < 0.25 and hint or nil
+			local now = os.clock()
+			-- fireOne calls this once per pellet in the same instant; draw one.
+			if now - lastDraw > 0.02 then
+				lastDraw = now
+				local from = hint and hint.origin or origin
+				local dir = hint and hint.dir or direction
+				task.spawn(function()
+					local ok, err = pcall(fly, from, dir, v0, drag, hint)
+					if not ok then warn('[KOBALT] tracer error: ' .. tostring(err)) end
+				end)
+			end
 		end
-		return store.original(origin, direction, ...)
+		return store.original(origin, direction, v0, drag, ...)
 	end
 else
 	vape:CreateNotification('Bullet Tracers', 'BallisticsFx unavailable, tracers inactive', 10, 'alert')
 end
+
+vape:Clean(function()
+	if managerConn then managerConn:Disconnect() managerConn = nil end
+	for _, seg in segments do
+		seg.core:Destroy()
+		seg.glow:Destroy()
+	end
+	table.clear(segments)
+end)
 end
 
 -- ===== Combat/HitConfirm.lua =====
@@ -2607,6 +2787,319 @@ FlashDuration = HitConfirm:CreateSlider({
 
 if WeaponService and WeaponService.HitMarker then
 	vape:Clean(WeaponService.HitMarker:Connect(flash))
+end
+end
+
+-- ===== Combat/HitEffects.lua =====
+do
+-- Hit sounds and hit effects.
+--
+-- Both hang off WeaponClientService.HitMarker, which fires with ("Hit" | "Headshot" | "Knock" | "Kill",
+-- data) from the server's HitConfirm event (onHitConfirm, WeaponClientService:2011). That is the
+-- server telling you a hit landed, so these only react to real hits, not to a bullet that merely
+-- flew near someone. A Kill or Knock that was also a headshot arrives as "Kill"/"Knock" with
+-- data.headshot set, so the headshot flag is read off the data as well as the kind.
+
+local tweenService = cloneref(game:GetService('TweenService'))
+local lighting = cloneref(game:GetService('Lighting'))
+local soundService = cloneref(game:GetService('SoundService'))
+
+local weaponService
+pcall(function()
+	weaponService = require(game:GetService('ReplicatedStorage').RELOCATED_MODULES.Systems.Gameplay.WeaponSystem.SystemPackage.WeaponClientService)
+end)
+
+local function classify(kind, data)
+	if type(data) == 'table' and data.blocked then return nil end
+	local headshot = kind == 'Headshot' or (type(data) == 'table' and data.headshot == true)
+	if kind == 'Kill' then return headshot and 'KillHead' or 'Kill' end
+	if kind == 'Knock' then return headshot and 'KnockHead' or 'Knock' end
+	return headshot and 'Headshot' or 'Hit'
+end
+
+-- ── Hit sounds ───────────────────────────────────────────────────────────────
+
+local HitSounds, SoundHead, SoundBody, SoundKill, SoundVolume, SoundPitch, CustomFile
+
+local SOUND_FILE = 'newvape/assets/kobalt/headshot.mp3'
+-- The Rust headshot clip. Used only to fetch the file once if it is not already in the workspace.
+local SOUND_URL = 'https://www.myinstants.com/media/sounds/eaolwpzhgsba.mp3'
+local getAsset = getcustomasset or getsynasset
+
+local assetCache = {}
+local fetching = {}
+
+local function hasFile(path)
+	local ok, found = pcall(isfile, path)
+	return ok and found == true
+end
+
+local function ensureFolders()
+	for _, folder in {'newvape', 'newvape/assets', 'newvape/assets/kobalt'} do
+		pcall(function()
+			if not isfolder(folder) then makefolder(folder) end
+		end)
+	end
+end
+
+-- Resolves a workspace file to a playable asset id. Never blocks the caller: the download, when one
+-- is needed, runs on its own thread and the first hit after it finishes is the first to play.
+local function resolve(path)
+	if assetCache[path] then return assetCache[path] end
+	if not getAsset then return nil end
+	if not hasFile(path) then
+		if path == SOUND_FILE and not fetching[path] then
+			fetching[path] = true
+			task.spawn(function()
+				ensureFolders()
+				local ok, body = pcall(function() return game:HttpGet(SOUND_URL, true) end)
+				if ok and type(body) == 'string' and #body > 1000 then
+					pcall(writefile, path, body)
+				else
+					vape:CreateNotification('Hit Sounds', 'Rust headshot sound is missing from ' .. path, 8, 'alert')
+				end
+				fetching[path] = nil
+			end)
+		end
+		return nil
+	end
+	local ok, asset = pcall(getAsset, path)
+	if ok and asset then
+		assetCache[path] = asset
+		return asset
+	end
+	return nil
+end
+
+local function play(path, volume, pitch)
+	local asset = resolve(path)
+	if not asset then return end
+	local sound = Instance.new('Sound')
+	sound.SoundId = asset
+	sound.Volume = volume
+	sound.PlaybackSpeed = pitch
+	sound.Parent = soundService
+	sound:Play()
+	sound.Ended:Once(function() sound:Destroy() end)
+	-- A clip that never reports Ended (failed load) must not stay behind.
+	task.delay(5, function() if sound.Parent then sound:Destroy() end end)
+end
+
+local function playFor(class)
+	local path = SOUND_FILE
+	local custom = CustomFile.Value
+	if type(custom) == 'string' and custom ~= '' and hasFile(custom) then path = custom end
+
+	local volume = SoundVolume.Value / 100
+	local pitch = SoundPitch.Value / 100
+	if class == 'Headshot' or class == 'KillHead' or class == 'KnockHead' then
+		if SoundHead.Enabled then play(path, volume, pitch) end
+	elseif class == 'Kill' or class == 'Knock' then
+		-- A body kill reuses the clip lower and louder, so it reads as a different event.
+		if SoundKill.Enabled then play(path, math.min(volume * 1.2, 10), pitch * 0.8) end
+	else
+		if SoundBody.Enabled then play(path, volume * 0.6, pitch * 1.4) end
+	end
+end
+
+HitSounds = vape.Categories.Combat:CreateModule({
+	Name = 'Hit Sounds',
+	Function = function(callback)
+		-- Warm the asset so the first hit is not the one that waits on it. resolve never yields.
+		if callback then resolve(SOUND_FILE) end
+	end,
+	ExtraText = function() return 'Rust' end,
+	Tooltip = 'Plays the Rust headshot sound when the server confirms a hit'
+})
+SoundHead = HitSounds:CreateToggle({Name = 'Headshot', Default = true})
+SoundKill = HitSounds:CreateToggle({Name = 'Kill / Knock', Default = true, Tooltip = 'Body kills and knocks, at a lower pitch'})
+SoundBody = HitSounds:CreateToggle({Name = 'Body Hit', Default = false, Tooltip = 'Ordinary hits, quieter and higher pitched'})
+SoundVolume = HitSounds:CreateSlider({Name = 'Volume', Min = 0, Max = 300, Default = 100, Suffix = '%'})
+SoundPitch = HitSounds:CreateSlider({Name = 'Pitch', Min = 50, Max = 200, Default = 100, Suffix = '%'})
+CustomFile = HitSounds:CreateTextBox({
+	Name = 'Custom File',
+	Default = '',
+	Function = function() end,
+	Tooltip = 'Workspace path of your own sound (mp3 / ogg). Empty uses the Rust headshot clip'
+})
+
+-- ── Hit effects ──────────────────────────────────────────────────────────────
+
+local HitEffects, FxHighlight, FxParticles, FxShockwave, FxScreen, FxBloom, FxColor, FxHeadColor, FxScale
+
+local effectFolder
+local function folder()
+	if effectFolder and effectFolder.Parent then return effectFolder end
+	effectFolder = workspace:FindFirstChild('__vapeTracers') or Instance.new('Folder')
+	effectFolder.Name = '__vapeTracers'
+	effectFolder.Parent = workspace
+	return effectFolder
+end
+
+local function colourOf(slider)
+	return Color3.fromHSV(slider.Hue, slider.Sat, slider.Value)
+end
+
+-- Where the hit landed. The tracer records where its streak arrived when that was a body; if the
+-- bullet ended on cover (Wallbang, a shifted origin) SilentAim's aim point is the better answer.
+local function impactFor()
+	local now = os.clock()
+	local impact = kobalt.lastImpact
+	if impact and impact.entity and now - impact.at < 2 and impact.model and impact.model.Parent then
+		return impact.position, impact.model
+	end
+	local aimed = kobalt.lastShotTarget
+	if aimed and now - aimed.at < 2 and aimed.entity and aimed.entity.Character and aimed.entity.Character.Parent then
+		return aimed.point, aimed.entity.Character
+	end
+	return nil, nil
+end
+
+local function tweenOut(instance, seconds, goal, style)
+	local tween = tweenService:Create(instance, TweenInfo.new(seconds, style or Enum.EasingStyle.Quad, Enum.EasingDirection.Out), goal)
+	tween:Play()
+	return tween
+end
+
+local function highlightEffect(model, colour, head)
+	local light = Instance.new('Highlight')
+	light.Adornee = model
+	light.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+	light.FillColor = colour
+	light.OutlineColor = colour
+	light.FillTransparency = head and 0.15 or 0.4
+	light.OutlineTransparency = 0
+	light.Parent = folder()
+	local life = head and 0.45 or 0.3
+	tweenOut(light, life, {FillTransparency = 1, OutlineTransparency = 1})
+	task.delay(life + 0.1, function() light:Destroy() end)
+end
+
+local function particleEffect(position, colour, scale, head)
+	local anchor = Instance.new('Part')
+	anchor.Anchored = true
+	anchor.CanCollide = false
+	anchor.CanQuery = false
+	anchor.CanTouch = false
+	anchor.Transparency = 1
+	anchor.Size = Vector3.one * 0.2
+	anchor.Position = position
+	anchor.Parent = folder()
+
+	local emitter = Instance.new('ParticleEmitter')
+	emitter.Texture = 'rbxasset://textures/particles/sparkles_main.dds'
+	emitter.Color = ColorSequence.new(colour)
+	emitter.LightEmission = 1
+	emitter.Lifetime = NumberRange.new(0.25, 0.55)
+	emitter.Speed = NumberRange.new(14 * scale, 32 * scale)
+	emitter.SpreadAngle = Vector2.new(180, 180)
+	emitter.Drag = 5
+	emitter.Size = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0.5 * scale),
+		NumberSequenceKeypoint.new(1, 0)
+	})
+	emitter.Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0),
+		NumberSequenceKeypoint.new(1, 1)
+	})
+	emitter.Rate = 0
+	emitter.Parent = anchor
+	emitter:Emit(head and 36 or 18)
+	task.delay(1.2, function() anchor:Destroy() end)
+end
+
+local function shockwaveEffect(position, colour, scale, head)
+	local ring = Instance.new('Part')
+	ring.Shape = Enum.PartType.Ball
+	ring.Material = Enum.Material.Neon
+	ring.Color = colour
+	ring.Anchored = true
+	ring.CanCollide = false
+	ring.CanQuery = false
+	ring.CanTouch = false
+	ring.CastShadow = false
+	ring.Transparency = 0.2
+	ring.Size = Vector3.one * 0.3
+	ring.Position = position
+	ring.Parent = folder()
+	local life = head and 0.4 or 0.28
+	tweenOut(ring, life, {Size = Vector3.one * (head and 7 or 4.5) * scale, Transparency = 1})
+	task.delay(life + 0.1, function() ring:Destroy() end)
+end
+
+-- The screen effects are Lighting post-processing, which is as close to a shader as a Roblox
+-- client script gets. Each is created per hit and removed, so nothing is left behind in Lighting.
+local function screenEffect(colour, head)
+	local flash = Instance.new('ColorCorrectionEffect')
+	flash.Name = '__vapeHitFlash'
+	flash.TintColor = colour:Lerp(Color3.new(1, 1, 1), 0.35)
+	flash.Saturation = head and 0.35 or 0.15
+	flash.Brightness = head and 0.12 or 0.06
+	flash.Parent = lighting
+	local life = head and 0.28 or 0.18
+	tweenOut(flash, life, {TintColor = Color3.new(1, 1, 1), Saturation = 0, Brightness = 0})
+	task.delay(life + 0.1, function() flash:Destroy() end)
+end
+
+local function bloomEffect(head)
+	local bloom = Instance.new('BloomEffect')
+	bloom.Name = '__vapeHitBloom'
+	bloom.Intensity = head and 1.6 or 0.8
+	bloom.Size = head and 32 or 20
+	bloom.Threshold = 0.8
+	bloom.Parent = lighting
+	local life = head and 0.35 or 0.22
+	tweenOut(bloom, life, {Intensity = 0, Size = 0})
+	task.delay(life + 0.1, function() bloom:Destroy() end)
+end
+
+local function onHit(kind, data)
+	if not (HitEffects.Enabled and alive()) then return end
+	local class = classify(kind, data)
+	if not class then return end
+	local head = class == 'Headshot' or class == 'KillHead' or class == 'KnockHead'
+	local colour = colourOf(head and FxHeadColor or FxColor)
+	local scale = FxScale.Value / 100
+
+	local position, model = impactFor()
+	if position then
+		if FxHighlight.Enabled and model then highlightEffect(model, colour, head) end
+		if FxParticles.Enabled then particleEffect(position, colour, scale, head) end
+		if FxShockwave.Enabled then shockwaveEffect(position, colour, scale, head) end
+	end
+	if FxScreen.Enabled then screenEffect(colour, head) end
+	if FxBloom.Enabled then bloomEffect(head) end
+end
+
+HitEffects = vape.Categories.Combat:CreateModule({
+	Name = 'Hit Effects',
+	Function = function() end,
+	ExtraText = function() return 'KOBALT' end,
+	Tooltip = 'Highlight, particles, shockwave and screen effects on a server-confirmed hit'
+})
+FxHighlight = HitEffects:CreateToggle({Name = 'Highlight', Default = true, Tooltip = 'Glows the enemy through walls for a moment'})
+FxParticles = HitEffects:CreateToggle({Name = 'Particles', Default = true})
+FxShockwave = HitEffects:CreateToggle({Name = 'Shockwave', Default = true})
+FxScreen = HitEffects:CreateToggle({Name = 'Screen Flash', Default = true, Tooltip = 'Quick colour-correction pulse'})
+FxBloom = HitEffects:CreateToggle({Name = 'Bloom Pulse', Default = false, Tooltip = 'Quick bloom pulse; stronger on a headshot'})
+FxScale = HitEffects:CreateSlider({Name = 'Size', Min = 25, Max = 300, Default = 100, Suffix = '%'})
+FxColor = HitEffects:CreateColorSlider({Name = 'Hit Color', Function = function() end})
+FxHeadColor = HitEffects:CreateColorSlider({Name = 'Headshot Color', Function = function() end})
+
+if weaponService and weaponService.HitMarker then
+	vape:Clean(weaponService.HitMarker:Connect(function(kind, data)
+		local ok, err = pcall(onHit, kind, data)
+		if not ok then warn('[KOBALT] hit effect error: ' .. tostring(err)) end
+		local okSound, errSound = pcall(function()
+			if HitSounds.Enabled and alive() then
+				local class = classify(kind, data)
+				if class then playFor(class) end
+			end
+		end)
+		if not okSound then warn('[KOBALT] hit sound error: ' .. tostring(errSound)) end
+	end))
+else
+	vape:CreateNotification('Hit Effects', 'HitMarker unavailable, hit sounds and effects inactive', 10, 'alert')
 end
 end
 
