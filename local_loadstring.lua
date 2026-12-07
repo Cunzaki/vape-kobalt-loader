@@ -782,6 +782,7 @@ applyAll()
 end
 
 -- ===== Combat/SilentAim.lua =====
+do
 --[[
 	SilentAim.
 
@@ -922,10 +923,19 @@ local function segmentClear(from, to, ignore, solid)
 	return false
 end
 
+-- A table constructor with a nil in it (no character yet, no tracer folder) leaves holes, which
+-- RaycastParams rejects. Build the list from what exists.
+local function ignoreList(part)
+	local list = {}
+	for _, inst in {lplr.Character, part.Parent, workspace.CurrentCamera, workspace:FindFirstChild('__vapeTracers')} do
+		list[#list + 1] = inst
+	end
+	return list
+end
+
 -- `point` is where on the part to look; the part's own position when omitted.
 local function canSee(origin, part, point)
-	return segmentClear(origin, point or part.Position,
-		{lplr.Character, part.Parent, workspace.CurrentCamera, workspace:FindFirstChild('__vapeTracers')})
+	return segmentClear(origin, point or part.Position, ignoreList(part))
 end
 
 -- ── Hitbox Expander ──────────────────────────────────────────────────────────
@@ -1342,7 +1352,7 @@ local function arcClear(origin, dir, stats, distance)
 end
 
 local function shiftIgnore(ent, part)
-	shiftParams.FilterDescendantsInstances = {lplr.Character, part.Parent, workspace.CurrentCamera, workspace:FindFirstChild('__vapeTracers')}
+	shiftParams.FilterDescendantsInstances = ignoreList(part)
 end
 
 -- The HRP test asks a different question from every other ray in this file: can you physically
@@ -1794,7 +1804,7 @@ local function liveScan(camera)
 	currentTarget, currentPoint, currentDist = pick.entity, point or pointOn(pick.entity, pick.part, pick.frac), pick.dist
 end
 
-local function redraw()
+local function drawFrame()
 	if not alive() then return removeDrawings() end
 	if not optionsReady then return end
 	local camera = workspace.CurrentCamera
@@ -1898,6 +1908,28 @@ local function redraw()
 		marker.line.Visible = true
 	else
 		marker.line.Visible = false
+	end
+end
+
+-- Everything drawn, hidden in one go. A Drawing keeps showing whatever it last held, so if a frame
+-- errors halfway the marker, brackets and text would otherwise sit on screen until the next
+-- successful frame -- which never comes if the same error repeats.
+local function hideAll()
+	if fovCircle then fovCircle.Visible = false end
+	for _, obj in marker do obj.Visible = false end
+	for _, obj in status do obj.Visible = false end
+end
+
+local warnedAt = 0
+local function redraw()
+	local ok, err = pcall(drawFrame)
+	if ok then return end
+	pcall(hideAll)
+	livePick, lockedTarget = nil, nil
+	currentTarget, currentPoint, currentDist = nil, nil, nil
+	if os.clock() - warnedAt > 5 then
+		warnedAt = os.clock()
+		warn('[KOBALT] SilentAim draw error: ' .. tostring(err))
 	end
 end
 
@@ -2142,7 +2174,10 @@ installWeaponHooks()
 optionsReady = true
 setWallbang(SilentAim.Enabled and Wallbang.Enabled)
 syncDrawings()
+end
+
 -- ===== Combat/BulletTracers.lua =====
+do
 -- Bullet tracers, drawn from the shot the game actually fired.
 --
 -- This used to wrap workspace.__namecall and watch for the long camera raycast. That ray is only
@@ -2323,6 +2358,8 @@ if fx then
 else
 	vape:CreateNotification('Bullet Tracers', 'BallisticsFx unavailable, tracers inactive', 10, 'alert')
 end
+end
+
 -- ===== Combat/HitConfirm.lua =====
 do
 -- Hit confirmation flash: draws a brief crosshair burst whenever a hit registers.
