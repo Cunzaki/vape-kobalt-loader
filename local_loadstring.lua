@@ -1250,6 +1250,18 @@ local ARC_SLICE = (ballistics and type(ballistics.MAX_SEG) == 'number' and balli
 -- v0/drag come from the weapon stats table and this runs inside the FireServer hook.
 local ARC_MIN_STEPS, ARC_MAX_STEPS = 4, 20
 
+local arcCheckParams = RaycastParams.new()
+arcCheckParams.FilterType = Enum.RaycastFilterType.Exclude
+
+local function arcPassThrough(inst)
+	if collectionService:HasTag(inst, 'Glass') then return true end
+	local store = shared.__kobaltPassThrough
+	local pass = store and store.original
+	if not pass then return false end
+	local ok, value = pcall(pass, inst)
+	return ok and value == true
+end
+
 -- The game despawns a bullet at maxT = min(timeFor(v0, drag, stats.range), 4) (fireOne:1535). A point
 -- that takes longer than that to reach is out of range for the shot no matter what is in the way.
 local function maxFlight(stats, v0, drag)
@@ -1263,13 +1275,21 @@ local function maxFlight(stats, v0, drag)
 end
 
 local function arcClear(origin, dir, stats, distance)
-	if not (ballistics and ballistics.position) then return true end
+	if not ballistics then return true end
 	local v0 = (stats and type(stats.v0) == 'number' and stats.v0 > 1) and stats.v0 or FALLBACK_SPEED
 	local drag = (stats and type(stats.drag) == 'number') and stats.drag or 0
 	local total = flightTime(stats, distance)
 	if type(total) ~= 'number' or total ~= total or total <= 0 then return true end
 	if total > maxFlight(stats, v0, drag) + 1e-3 then return false end
 	local steps = math.clamp(math.ceil(total / ARC_SLICE), ARC_MIN_STEPS, ARC_MAX_STEPS)
+	-- castArc uses the module's internal position integrator (not the hooked export), same as the
+	-- server replay. See RE/kobalt/BALLISTICS.md §4.
+	if ballistics.castArc then
+		arcCheckParams.FilterDescendantsInstances = shiftParams.FilterDescendantsInstances
+		local ok, hit = pcall(ballistics.castArc, origin, dir, v0, drag, 0, total, steps, arcCheckParams, arcPassThrough)
+		if ok then return hit == nil end
+	end
+	if not ballistics.position then return true end
 	local previous = origin
 	for step = 1, steps do
 		local ok, point = pcall(ballistics.position, origin, dir, v0, drag, total * step / steps)
