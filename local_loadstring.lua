@@ -397,13 +397,12 @@ do
 				local filter = active and active[self]
 				-- The origin holder lives in shared because this hook outlives the generation that
 				-- installed it; a captured kobalt would be the previous generation's table.
-				local pending
 				if shared.__kobaltShot then
-					pending = shared.__kobaltShot.pendingOrigin
+					-- Stale walk state from a previous shot; filters do not take this as an argument.
 					shared.__kobaltShot.pendingOrigin = nil
 				end
 				if filter then
-					local allowed, verdict = pcall(filter, self, pending, ...)
+					local allowed, verdict = pcall(filter, self, ...)
 					if allowed and verdict == false then return end
 				end
 				return hooked(self, ...)
@@ -431,13 +430,11 @@ do
 					local filter = active and active[self]
 					-- Consumed on every FireServer, filter or not: a stale origin would otherwise be
 					-- picked up by whatever position() call happened to run next.
-					local pending
 					if shared.__kobaltShot then
-						pending = shared.__kobaltShot.pendingOrigin
 						shared.__kobaltShot.pendingOrigin = nil
 					end
 					if filter then
-						local allowed, verdict = pcall(filter, self, pending, ...)
+						local allowed, verdict = pcall(filter, self, ...)
 						if allowed and verdict == false then return end
 						local hook = shared.__kobaltRemoteHook
 						if hook and hook.real then return hook.real(self, ...) end
@@ -1065,6 +1062,26 @@ local function muzzleAttachment(char)
 	return weapon:FindFirstChild('MuzzleTip') or weapon:FindFirstChild('Muzzle')
 end
 
+-- Same source fireOne uses for v150/v151 before it builds v154 (:1322-1352).
+local function aimRay()
+	local char = lplr.Character
+	if char and char:GetAttribute('InVehicle') == true and vehicleService then
+		local ok, pos, dir = pcall(vehicleService.getAimRay)
+		if ok and typeof(pos) == 'Vector3' and typeof(dir) == 'Vector3' and dir.Magnitude > 0.0001 then
+			return pos, dir.Unit
+		end
+	end
+	if cameraService then
+		local ok, pos, dir = pcall(cameraService.getAimRay)
+		if ok and typeof(pos) == 'Vector3' and typeof(dir) == 'Vector3' and dir.Magnitude > 0.0001 then
+			return pos, dir.Unit
+		end
+	end
+	local camera = workspace.CurrentCamera
+	if camera then return camera.CFrame.Position, camera.CFrame.LookVector end
+	return nil, nil
+end
+
 local function shotOrigin(camPos, camDir)
 	local char = lplr.Character
 	if not char or not char.Parent then return camPos end
@@ -1131,8 +1148,9 @@ local function aimSolve(camDir)
 
 	local camera = workspace.CurrentCamera
 	if not camera then return nil end
-	local unit = camDir.Unit
-	local origin = shotOrigin(camera.CFrame.Position, unit)
+	local camPos, unit = aimRay()
+	if not camPos then return nil end
+	local origin = shotOrigin(camPos, unit)
 
 	-- Selection is judged against the cursor; the shot still leaves along the direction the game
 	-- built, which is what the solver replaces below.
@@ -1326,7 +1344,7 @@ local function shiftOrigin(origin, part, frac, target, ent, stats)
 		local back = index * step
 		if back > length - gap or (range and back > range) then break end
 		local candidate = target - unit * back
-		if not canSee(candidate, part, target) and pointReachable(candidate, ent, part, frac, stats) then
+		if pointReachable(candidate, ent, part, frac, stats) then
 			return candidate
 		end
 	end
@@ -1380,9 +1398,9 @@ local function installWeaponHooks()
 		local target = shot.point
 		local moved
 
-		-- A blocked shot first tries the free fix: another zone of the same body with a clear line
-		-- from where you actually stand. That costs the server's observation nothing.
-		if Wallbang.Enabled and typeof(target) == 'Vector3' and shot.part.Parent then
+		-- A blocked shot first tries the free fix: another zone of the same body with a clear arc
+		-- from where you actually stand. Wallbang is not required; it only arms pass-through later.
+		if typeof(target) == 'Vector3' and shot.part.Parent then
 			local _, part, frac = resolveBlocked(origin, shot.entity, shot.part, shot.frac, shot.stats)
 			if part and part.Parent and (part ~= shot.part or frac ~= shot.frac) then
 				shot.part, shot.frac = part, frac
@@ -1409,7 +1427,7 @@ local function installWeaponHooks()
 					payload.origin, payload.dir = candidate, dir
 					origin, target = candidate, point or target
 					shot.point = target
-					moved = {from = claimed, to = candidate}
+					moved = {from = origin, to = candidate}
 					shiftAt = os.clock()
 				end
 			end
@@ -1508,8 +1526,9 @@ local function visibilityState()
 	local camera = workspace.CurrentCamera
 	if not camera then return nil end
 
-	local cf = camera.CFrame
-	local origin = shotOrigin(cf.Position, cf.LookVector)
+	local camPos, camDir = aimRay()
+	if not camPos then return nil end
+	local origin = shotOrigin(camPos, camDir)
 	local part, frac = aimPart(ent, origin, AimPart.Value == 'Auto' and weaponStats() or nil)
 	if not (part and part.Parent) then return nil end
 	if canSee(origin, part, pointOn(ent, part, frac)) then
@@ -1541,8 +1560,9 @@ local function updateAimStatus()
 
 	local camera = workspace.CurrentCamera
 	if not camera then return end
-	local cf = camera.CFrame
-	local origin = shotOrigin(cf.Position, cf.LookVector)
+	local camPos, camDir = aimRay()
+	if not camPos then return end
+	local origin = shotOrigin(camPos, camDir)
 	local stats = weaponStats()
 	if pointReachable(origin, pick.entity, pick.part, pick.frac, stats) then
 		aimStatus.clear, aimStatus.zone = true, nil
@@ -1664,9 +1684,14 @@ local function liveScan(camera)
 		lockedTarget, currentTarget, currentPoint, currentDist = nil, nil, nil, nil
 		return
 	end
-	local cf = camera.CFrame
-	local origin = shotOrigin(cf.Position, cf.LookVector)
-	local pick = pickTarget(origin, aimReference(camera, cf.LookVector))
+	local camPos, camDir = aimRay()
+	if not camPos then
+		livePick = nil
+		currentTarget, currentPoint, currentDist = nil, nil, nil
+		return
+	end
+	local origin = shotOrigin(camPos, camDir)
+	local pick = pickTarget(origin, aimReference(camera, camDir))
 	if not pick then
 		livePick = nil
 		currentTarget, currentPoint, currentDist = nil, nil, nil
