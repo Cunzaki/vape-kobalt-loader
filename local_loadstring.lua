@@ -307,7 +307,7 @@ shared.__kobaltGen = (shared.__kobaltGen or 0) + 1
 -- Pinned to the commit that carries this build. The ?t= buster is useless here: raw.githubusercontent
 -- ignores query strings for its cache key and keeps serving the old main for up to 5 minutes (longer
 -- on a warm edge node), so a fresh push used to load the previous build. Bump this sha on every push.
-shared.vapeLoader = "loadstring(game:HttpGet('https://raw.githubusercontent.com/Cunzaki/vape-kobalt-loader/b1b1ebdf2c8b8684139cfc1890c5feb9f13da186/local_loadstring.lua', true))()"
+shared.vapeLoader = "loadstring(game:HttpGet('https://raw.githubusercontent.com/Cunzaki/vape-kobalt-loader/1f5e5c422dc8a583a84cfe9ebc3f3e21e5370ca7/local_loadstring.lua', true))()"
 
 local vape = loadstring(patchCompiledChunk(fetchAsset('guis/new.lua')), 'gui')()
 shared.vape = vape
