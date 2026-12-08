@@ -304,7 +304,9 @@ if shared.vape then
 	shared.vape:Uninject()
 end
 shared.__kobaltGen = (shared.__kobaltGen or 0) + 1
--- ?t= busts the raw.githubusercontent CDN cache, which otherwise serves a stale main for minutes after a push.
+-- Pinned to the commit that carries this build. The ?t= buster is useless here: raw.githubusercontent
+-- ignores query strings for its cache key and keeps serving the old main for up to 5 minutes (longer
+-- on a warm edge node), so a fresh push used to load the previous build. Bump this sha on every push.
 shared.vapeLoader = "loadstring(game:HttpGet('https://raw.githubusercontent.com/Cunzaki/vape-kobalt-loader/7c9918d6de05be6e753274c081a16ad32fae0e93/local_loadstring.lua', true))()"
 
 local vape = loadstring(patchCompiledChunk(fetchAsset('guis/new.lua')), 'gui')()
@@ -316,6 +318,7 @@ loadstring(universal, 'universal')()
 if game.PlaceId == 116409709288055 then
 	local kobaltBuild = [==========[
 -- ===== base.lua =====
+do
 local loadstring = function(...)
 	local res, err = loadstring(...)
 	if err and vape then
@@ -617,7 +620,10 @@ run(function()
 	end))
 end)
 
+end
+
 -- ===== Combat/SilentAim.lua =====
+do
 --[[
 	SilentAim.
 
@@ -2033,7 +2039,10 @@ optionsReady = true
 setWallbang(SilentAim.Enabled and Wallbang.Enabled)
 syncDrawings()
 
+end
+
 -- ===== Combat/GunMods.lua =====
+do
 local relocated = cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES.Systems
 local Ballistics, WeaponStats, CameraService, WeaponService
 local loaded = pcall(function()
@@ -2277,7 +2286,10 @@ end)
 ready = true
 applyAll()
 
+end
+
 -- ===== Blatant/MovementMods.lua =====
+do
 local movementPackage = cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES.Systems.Gameplay.MovementSystem.SystemPackage
 local MovementConfig, MovementService
 local movementLoaded = pcall(function()
@@ -2518,7 +2530,10 @@ InstantDrop = MovementMods:CreateToggle({
 })
 movementReady = true
 
+end
+
 -- ===== Utility/Trolls.lua =====
+do
 local trollRelocated = cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES
 local trollMovement, trollCamera, moveRemote
 pcall(function()
@@ -2588,7 +2603,10 @@ TrollRate = Trolls:CreateSlider({
 	Suffix = '/s'
 })
 
+end
+
 -- ===== Utility/MoveStateGovernor.lua =====
+do
 local relocated = cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES
 local MovementConfig
 local loaded = pcall(function()
@@ -2794,7 +2812,10 @@ shared.__kobaltAllowMoveState = allow
 shared.__kobaltMoveStateCeiling = ceiling
 shared.__kobaltMoveStateMaxRate = maxRate
 
+end
+
 -- ===== Utility/RiskWatch.lua =====
+do
 local relocated = cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES.Systems
 local Bands, MovementConfig, MovementService
 -- AntiCheatBands may be server-only; a failed require here must not block the movement modules.
@@ -3030,7 +3051,10 @@ TeleportCheck = Dashboard:CreateToggle({Name = 'Teleport', Default = true, Funct
 DriftCheck = Dashboard:CreateToggle({Name = 'Config Drift', Default = true, Function = function() end, Tooltip = 'Alarms when the live movement config differs from stock'})
 ShowDetail = Dashboard:CreateToggle({Name = 'Console Output', Default = false, Function = function() end})
 
+end
+
 -- ===== Utility/LootFilter.lua =====
+do
 local lootService, lootConfig, itemConfig
 local loaded = pcall(function()
 	local pkg = cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES.Systems.Gameplay
@@ -3152,7 +3176,7 @@ ShowNearby = LootFilter:CreateToggle({Name = 'Show Count', Default = true})
 shared.__kobaltLootRarity = function(itemId)
 	return {id = itemId, weight = weightOf(itemId), rare = isRare(itemId), category = categoryOf(itemId)}
 end
-
+end
 ]==========]
 	gameScript = kobaltBuild
 	if writefile then pcall(writefile, 'newvape/games/116409709288055.lua', kobaltBuild) end
