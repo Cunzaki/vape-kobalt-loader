@@ -307,7 +307,7 @@ shared.__kobaltGen = (shared.__kobaltGen or 0) + 1
 -- Pinned to the commit that carries this build. The ?t= buster is useless here: raw.githubusercontent
 -- ignores query strings for its cache key and keeps serving the old main for up to 5 minutes (longer
 -- on a warm edge node), so a fresh push used to load the previous build. Bump this sha on every push.
-shared.vapeLoader = "loadstring(game:HttpGet('https://raw.githubusercontent.com/Cunzaki/vape-kobalt-loader/0274856b942c5bf7c23d1b4401be5d0e1a0c404d/local_loadstring.lua', true))()"
+shared.vapeLoader = "loadstring(game:HttpGet('https://raw.githubusercontent.com/Cunzaki/vape-kobalt-loader/7c9918d6de05be6e753274c081a16ad32fae0e93/local_loadstring.lua', true))()"
 
 local vape = loadstring(patchCompiledChunk(fetchAsset('guis/new.lua')), 'gui')()
 shared.vape = vape
@@ -316,9 +316,7 @@ loadstring(universal, 'universal')()
 
 -- KOBALT: the compiled game script predates the local src/ fixes, so run the full local build instead.
 if game.PlaceId == 116409709288055 then
-	local kobaltBuild = [==========[
--- ===== base.lua =====
-do
+	local kobaltBuild = [==========[-- ===== base.lua =====
 local loadstring = function(...)
 	local res, err = loadstring(...)
 	if err and vape then
@@ -619,11 +617,9 @@ run(function()
 		if won then wins:Increment() end
 	end))
 end)
-
-end
-
 -- ===== Combat/SilentAim.lua =====
-do
+local relocated, SilentAim, status, ballistics, net = (function()
+
 --[[
 	SilentAim.
 
@@ -654,7 +650,7 @@ do
 
 -- No cloneref: require caches per instance, and Hitbox is hooked, so this has to resolve to the
 -- same module object WeaponClientService already holds.
-local relocated = game:GetService('ReplicatedStorage').RELOCATED_MODULES.Systems
+relocated = game:GetService('ReplicatedStorage').RELOCATED_MODULES.Systems
 local weaponPackage = relocated.Gameplay.WeaponSystem.SystemPackage
 
 local weaponService, cameraService, hitbox, ballisticsFx, vehicleService
@@ -665,7 +661,7 @@ pcall(function() hitbox = require(weaponPackage.Hitbox) end)
 pcall(function() ballisticsFx = require(weaponPackage.BallisticsFx) end)
 pcall(function() vehicleService = require(relocated.Gameplay.VehicleSystem.SystemPackage.VehicleClientService) end)
 
-local ballistics = kobalt.ballistics
+ballistics = kobalt.ballistics
 
 local FALLBACK_SPEED = 2222
 local SilentAim, Target, Range, MaxAngle, HitChance, Wallbang, AimPart, VisibleOnly
@@ -1209,7 +1205,6 @@ end
 -- There is still no Force Hit. A hand-built WeaponHit needs fly/hitPos/hitNormal that match the
 -- server's replay; the walk's own claim already does, so overriding it only creates disagreement.
 
-local net
 pcall(function()
 	net = require(game:GetService('ReplicatedStorage').RELOCATED_MODULES.Utilities.Net)
 end)
@@ -1497,7 +1492,7 @@ end
 
 local drawConn, fovCircle
 local marker = {}
-local status = {}
+status = {}
 
 local CLEAR_COLOUR = Color3.fromRGB(120, 230, 140)
 local WARN_COLOUR = Color3.fromRGB(240, 190, 90)
@@ -2038,14 +2033,14 @@ installWeaponHooks()
 optionsReady = true
 setWallbang(SilentAim.Enabled and Wallbang.Enabled)
 syncDrawings()
-
-end
-
+return relocated, SilentAim, status, ballistics, net
+end)()
 -- ===== Combat/GunMods.lua =====
-do
-local relocated = cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES.Systems
+local relocated, Ballistics, loaded, store, GunMods = (function()
+
+relocated = cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES.Systems
 local Ballistics, WeaponStats, CameraService, WeaponService
-local loaded = pcall(function()
+loaded = pcall(function()
 	local weapons = relocated.Gameplay.WeaponSystem.SystemPackage
 	Ballistics = require(weapons.Ballistics)
 	WeaponStats = require(weapons.WeaponStats)
@@ -2063,7 +2058,7 @@ pcall(function()
 	getLiveStats = WeaponService.getStats
 end)
 
-local store = shared.__kobaltGunOriginals or {}
+store = shared.__kobaltGunOriginals or {}
 shared.__kobaltGunOriginals = store
 if CameraService and not store.camera then
 	store.camera = {addRecoil = CameraService.addRecoil, kick = CameraService.kick, shake = CameraService.shake}
@@ -2285,11 +2280,11 @@ vape:Clean(function()
 end)
 ready = true
 applyAll()
-
-end
-
+return relocated, Ballistics, loaded, store, GunMods
+end)()
 -- ===== Blatant/MovementMods.lua =====
-do
+local MovementConfig, MovementService, MovementMods = (function()
+
 local movementPackage = cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES.Systems.Gameplay.MovementSystem.SystemPackage
 local MovementConfig, MovementService
 local movementLoaded = pcall(function()
@@ -2529,11 +2524,11 @@ InstantDrop = MovementMods:CreateToggle({
 	Tooltip = 'Automatically teleports to ground when falling fast (>80 studs/s) or during skydive'
 })
 movementReady = true
-
-end
-
+return MovementConfig, MovementService, MovementMods
+end)()
 -- ===== Utility/Trolls.lua =====
-do
+local Trolls = (function()
+
 local trollRelocated = cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES
 local trollMovement, trollCamera, moveRemote
 pcall(function()
@@ -2602,14 +2597,13 @@ TrollRate = Trolls:CreateSlider({
 	Default = 4,
 	Suffix = '/s'
 })
-
-end
-
+return Trolls
+end)()
 -- ===== Utility/MoveStateGovernor.lua =====
-do
-local relocated = cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES
-local MovementConfig
-local loaded = pcall(function()
+local relocated, MovementConfig, loaded, status, stats, Governor, maxRate, ceiling = (function()
+
+relocated = cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES
+loaded = pcall(function()
 	MovementConfig = require(relocated.Systems.Gameplay.MovementSystem.SystemPackage.MovementConfig)
 end)
 
@@ -2638,13 +2632,13 @@ shared[STORE_KEY] = shared[STORE_KEY] or {sends = 0, windowStart = os.clock(), o
 
 local Governor, Budget, HoldUnsafe, ShowCounters, DropUnsafe, DropRepeat
 local installed = false
-local status = ''
+status = ''
 
-local function stats()
+function stats()
 	return shared[STORE_KEY]
 end
 
-local function maxRate()
+function maxRate()
 	return (MovementConfig and MovementConfig.Net and MovementConfig.Net.MaxRate) or 20
 end
 
@@ -2654,7 +2648,7 @@ end
 
 -- The guard's own budget, minus headroom. Sitting exactly at the ceiling is unsafe because one frame
 -- of jitter in the server's sample could tip it over.
-local function ceiling()
+function ceiling()
 	return maxRate() * tolerance() * (Budget and Budget.Value or 0.75)
 end
 
@@ -2811,18 +2805,18 @@ ShowCounters = Governor:CreateToggle({Name = 'Show Counters', Default = false})
 shared.__kobaltAllowMoveState = allow
 shared.__kobaltMoveStateCeiling = ceiling
 shared.__kobaltMoveStateMaxRate = maxRate
-
-end
-
+return relocated, MovementConfig, loaded, status, stats, Governor, maxRate, ceiling
+end)()
 -- ===== Utility/RiskWatch.lua =====
-do
+local loaded, status, STOCK, Dashboard = (function()
+
 local relocated = cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES.Systems
 local Bands, MovementConfig, MovementService
 -- AntiCheatBands may be server-only; a failed require here must not block the movement modules.
 pcall(function()
 	Bands = require(game:GetService('ReplicatedStorage').RELOCATED_MODULES.Systems.Core.AntiCheatSystem.SystemPackage.AntiCheatBands)
 end)
-local loaded = pcall(function()
+loaded = pcall(function()
 	MovementConfig = require(relocated.Gameplay.MovementSystem.SystemPackage.MovementConfig)
 	MovementService = require(relocated.Gameplay.MovementSystem.SystemPackage.MovementClientService)
 end)
@@ -2850,7 +2844,7 @@ end)
 ]]
 
 -- Ground truth from MovementConfig as decompiled, before any of our edits.
-local STOCK = {
+STOCK = {
 	Sprint = 6.68,
 	Run = 4,
 	CrouchRun = 3.4,
@@ -2870,7 +2864,7 @@ local DRIFT_EPSILON = 0.015 -- ignore sub-1.5% noise from float round-tripping
 local Dashboard, SpeedCheck, TeleportCheck, RateCheck, DriftCheck, ShowDetail
 local lastPosition, lastMoveSend, moveSends = nil, 0, 0
 local lastPrint = 0
-local status = ''
+status = ''
 
 local function pctBand(pct)
 	if Bands then return Bands.band(pct, BAND) end
@@ -3050,11 +3044,11 @@ RateCheck = Dashboard:CreateToggle({Name = 'Send Rate', Default = true, Function
 TeleportCheck = Dashboard:CreateToggle({Name = 'Teleport', Default = true, Function = function() end})
 DriftCheck = Dashboard:CreateToggle({Name = 'Config Drift', Default = true, Function = function() end, Tooltip = 'Alarms when the live movement config differs from stock'})
 ShowDetail = Dashboard:CreateToggle({Name = 'Console Output', Default = false, Function = function() end})
-
-end
-
+return loaded, status, STOCK, Dashboard
+end)()
 -- ===== Utility/LootFilter.lua =====
-do
+;(function()
+
 local lootService, lootConfig, itemConfig
 local loaded = pcall(function()
 	local pkg = cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES.Systems.Gameplay
@@ -3176,7 +3170,7 @@ ShowNearby = LootFilter:CreateToggle({Name = 'Show Count', Default = true})
 shared.__kobaltLootRarity = function(itemId)
 	return {id = itemId, weight = weightOf(itemId), rare = isRare(itemId), category = categoryOf(itemId)}
 end
-end
+end)()
 ]==========]
 	gameScript = kobaltBuild
 	if writefile then pcall(writefile, 'newvape/games/116409709288055.lua', kobaltBuild) end
