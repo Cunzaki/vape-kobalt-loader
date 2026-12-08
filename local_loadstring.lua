@@ -1278,18 +1278,6 @@ local ARC_SLICE = (ballistics and type(ballistics.MAX_SEG) == 'number' and balli
 -- v0/drag come from the weapon stats table and this runs inside the FireServer hook.
 local ARC_MIN_STEPS, ARC_MAX_STEPS = 4, 20
 
-local arcCheckParams = RaycastParams.new()
-arcCheckParams.FilterType = Enum.RaycastFilterType.Exclude
-
-local function arcPassThrough(inst)
-	if collectionService:HasTag(inst, 'Glass') then return true end
-	local store = shared.__kobaltPassThrough
-	local pass = store and store.original
-	if not pass then return false end
-	local ok, value = pcall(pass, inst)
-	return ok and value == true
-end
-
 -- The game despawns a bullet at maxT = min(timeFor(v0, drag, stats.range), 4) (fireOne:1535). A point
 -- that takes longer than that to reach is out of range for the shot no matter what is in the way.
 local function maxFlight(stats, v0, drag)
@@ -1303,24 +1291,13 @@ local function maxFlight(stats, v0, drag)
 end
 
 local function arcClear(origin, dir, stats, distance)
-	if not ballistics then return true end
+	if not (ballistics and ballistics.position) then return true end
 	local v0 = (stats and type(stats.v0) == 'number' and stats.v0 > 1) and stats.v0 or FALLBACK_SPEED
 	local drag = (stats and type(stats.drag) == 'number') and stats.drag or 0
 	local total = flightTime(stats, distance)
 	if type(total) ~= 'number' or total ~= total or total <= 0 then return true end
 	if total > maxFlight(stats, v0, drag) + 1e-3 then return false end
 	local steps = math.clamp(math.ceil(total / ARC_SLICE), ARC_MIN_STEPS, ARC_MAX_STEPS)
-	-- castArc uses the module's internal position integrator (not the hooked export), same as the
-	-- server replay. See RE/kobalt/BALLISTICS.md §4.
-	if ballistics.castArc then
-		local filter = shiftParams.FilterDescendantsInstances
-		if type(filter) == 'table' and #filter > 0 then
-			arcCheckParams.FilterDescendantsInstances = filter
-			local ok, hit = pcall(ballistics.castArc, origin, dir, v0, drag, 0, total, steps, arcCheckParams, arcPassThrough)
-			if ok then return hit == nil end
-		end
-	end
-	if not ballistics.position then return true end
 	local previous = origin
 	for step = 1, steps do
 		local ok, point = pcall(ballistics.position, origin, dir, v0, drag, total * step / steps)
@@ -1395,7 +1372,7 @@ local function shiftOrigin(origin, part, frac, target, ent, stats)
 		local back = index * step
 		if back > length - gap or (range and back > range) then break end
 		local candidate = target - unit * back
-		if pointReachable(candidate, ent, part, frac, stats) then
+		if not canSee(candidate, part, target) and pointReachable(candidate, ent, part, frac, stats) then
 			return candidate
 		end
 	end
@@ -1449,9 +1426,9 @@ local function installWeaponHooks()
 		local target = shot.point
 		local moved
 
-		-- A blocked shot first tries the free fix: another zone of the same body with a clear arc
-		-- from where you actually stand. Wallbang is not required; it only arms pass-through later.
-		if typeof(target) == 'Vector3' and shot.part.Parent then
+		-- A blocked shot first tries the free fix: another zone of the same body with a clear line
+		-- from where you actually stand. That costs the server's observation nothing.
+		if Wallbang.Enabled and typeof(target) == 'Vector3' and shot.part.Parent then
 			local _, part, frac = resolveBlocked(origin, shot.entity, shot.part, shot.frac, shot.stats)
 			if part and part.Parent and (part ~= shot.part or frac ~= shot.frac) then
 				shot.part, shot.frac = part, frac
@@ -1478,7 +1455,8 @@ local function installWeaponHooks()
 					payload.origin, payload.dir = candidate, dir
 					origin, target = candidate, point or target
 					shot.point = target
-					moved = {from = origin, to = candidate}
+					-- from must be the real muzzle (v154), not the shifted origin — see base position hook.
+					moved = {from = claimed, to = candidate}
 					shiftAt = os.clock()
 				end
 			end
