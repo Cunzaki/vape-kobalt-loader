@@ -805,7 +805,9 @@ end
 local function ignoreList(part)
 	local list = table.clone(bulletExclude())
 	for _, inst in {part.Parent, workspace:FindFirstChild('__vapeTracers')} do
-		list[#list + 1] = inst
+		if inst then
+			list[#list + 1] = inst
+		end
 	end
 	return list
 end
@@ -994,13 +996,40 @@ local function better(a, b, mode)
 	return a.angle < b.angle
 end
 
+-- Same fields as candidates() returns; built for one entity (sticky / marker) without the cone
+-- filter. Aim still only fires through pickTarget() when the entity is inside the cone.
+local function entityPick(ent, origin, aimDir)
+	if not eligible(ent) then return nil end
+	local stats = AimPart.Value == 'Auto' and weaponStats() or nil
+	local part, frac = aimPart(ent, origin, stats)
+	if not (part and part.Parent) then return nil end
+	local point = pointOn(ent, part, frac)
+	local offset = point - origin
+	local dist = offset.Magnitude
+	if dist < 0.5 then return nil end
+	return {
+		entity = ent,
+		part = part,
+		frac = frac,
+		dist = dist,
+		angle = math.acos(math.clamp(aimDir:Dot(offset / dist), -1, 1)),
+		health = (ent.Humanoid and ent.Humanoid.Health) or math.huge
+	}
+end
+
 -- Keeps the chosen enemy for a moment after they stop being the best pick. Without this the
 -- target flickers between two people standing near each other, every shot goes somewhere
 -- different, and the indicator is unreadable.
 local function pickTarget(origin, aimDir)
 	local list = candidates(origin, aimDir)
+	local now = os.clock()
 	if #list == 0 then
-		lockedTarget = nil
+		-- Weapon sway / getStats can empty the cone for a frame. Keep the lock for the marker; do not
+		-- return a pick here or aimSolve would shoot outside Max Angle.
+		if not (lockedTarget and now < lockedUntil and eligible(lockedTarget)) then
+			lockedTarget = nil
+			lockedUntil = 0
+		end
 		return nil
 	end
 
@@ -1014,7 +1043,6 @@ local function pickTarget(origin, aimDir)
 
 	-- The hold window only refreshes while the locked target is still the natural pick. This runs
 	-- every frame now, so refreshing it unconditionally would hold a target forever.
-	local now = os.clock()
 	if best.entity == lockedTarget then
 		lockedUntil = now + Sticky.Value
 	elseif held and now < lockedUntil then
@@ -1157,8 +1185,8 @@ local function aimSolve(camDir)
 	-- Fire at the target the marker is showing. Re-picking here with the shot's elevated direction
 	-- could choose someone else, which is why the shot and the marker used to disagree.
 	local pick = livePick
-	if not (pick and os.clock() - pick.at < 0.15 and pick.part.Parent and pick.entity.Alive ~= false
-		and eligible(pick.entity)) then
+	if not (pick and not pick.stickyOnly and os.clock() - pick.at < 0.15 and pick.part.Parent
+		and pick.entity.Alive ~= false and eligible(pick.entity)) then
 		pick = pickTarget(origin, aimReference(camera, unit))
 	end
 	if not pick then return nil end
@@ -1285,9 +1313,12 @@ local function arcClear(origin, dir, stats, distance)
 	-- castArc uses the module's internal position integrator (not the hooked export), same as the
 	-- server replay. See RE/kobalt/BALLISTICS.md §4.
 	if ballistics.castArc then
-		arcCheckParams.FilterDescendantsInstances = shiftParams.FilterDescendantsInstances
-		local ok, hit = pcall(ballistics.castArc, origin, dir, v0, drag, 0, total, steps, arcCheckParams, arcPassThrough)
-		if ok then return hit == nil end
+		local filter = shiftParams.FilterDescendantsInstances
+		if type(filter) == 'table' and #filter > 0 then
+			arcCheckParams.FilterDescendantsInstances = filter
+			local ok, hit = pcall(ballistics.castArc, origin, dir, v0, drag, 0, total, steps, arcCheckParams, arcPassThrough)
+			if ok then return hit == nil end
+		end
 	end
 	if not ballistics.position then return true end
 	local previous = origin
@@ -1570,8 +1601,12 @@ local function updateAimStatus()
 		return
 	end
 	local pick = livePick
-	if not (pick and pick.part.Parent) then
-		aimStatus.target = nil
+	if not (pick and pick.part and pick.part.Parent and not pick.stickyOnly) then
+		if lockedTarget and os.clock() < lockedUntil then
+			aimStatus.target = lockedTarget
+		else
+			aimStatus.target = nil
+		end
 		return
 	end
 	local now = os.clock()
@@ -1590,6 +1625,7 @@ local function updateAimStatus()
 	end
 	-- Not clear where it is aimed: name the zone that would be, if one is.
 	local options = AimPart.Value == 'Auto' and zoneOptions(pick.entity, stats) or {}
+	if type(options) ~= 'table' then options = {} end
 	for _, option in ipairs(options) do
 		if (option.part ~= pick.part or option.frac ~= pick.frac)
 			and pointReachable(origin, pick.entity, option.part, option.frac, stats) then
@@ -1691,6 +1727,7 @@ local function drawBrackets(box, colour)
 	for index, corner in corners do
 		local origin, across, down = corner[1], corner[2], corner[3]
 		local a, b = marker['c' .. index .. 'a'], marker['c' .. index .. 'b']
+		if not (a and b) then return end
 		a.From, a.To, a.Color, a.Visible = origin, origin + across, colour, true
 		b.From, b.To, b.Color, b.Visible = origin, origin + down, colour, true
 	end
@@ -1712,12 +1749,22 @@ local function liveScan(camera)
 	end
 	local origin = shotOrigin(camPos, camDir)
 	local pick = pickTarget(origin, aimReference(camera, camDir))
+	if not pick and lockedTarget and os.clock() < lockedUntil then
+		local hold = entityPick(lockedTarget, origin, camDir)
+		if hold then
+			hold.stickyOnly = true
+			pick = hold
+		end
+	end
 	if not pick then
 		livePick = nil
-		currentTarget, currentPoint, currentDist = nil, nil, nil
+		if not lockedTarget then
+			currentTarget, currentPoint, currentDist = nil, nil, nil
+		end
 		return
 	end
 	pick.at = os.clock()
+	pick.stickyOnly = pick.stickyOnly == true
 	livePick = pick
 	local _, point = solveDirection(origin, pick.part, pick.frac, pick.entity, weaponStats())
 	currentTarget, currentPoint, currentDist = pick.entity, point or pointOn(pick.entity, pick.part, pick.frac), pick.dist
@@ -1760,7 +1807,7 @@ local function drawFrame()
 			status.vis.Position = Vector2.new(aim.X - status.vis.TextBounds.X / 2, y)
 			y += 15
 		end
-		updateAimStatus()
+		pcall(updateAimStatus)
 		local aimText, aimColour = aimState()
 		status.shift.Visible = aimText ~= nil
 		if aimText then
@@ -1837,8 +1884,7 @@ local function redraw()
 	local ok, err = pcall(drawFrame)
 	if ok then return end
 	pcall(hideAll)
-	livePick, lockedTarget = nil, nil
-	currentTarget, currentPoint, currentDist = nil, nil, nil
+	-- Keep the lock; a one-frame draw error should not wipe the target until sticky expires.
 	if os.clock() - warnedAt > 5 then
 		warnedAt = os.clock()
 		warn('[KOBALT] SilentAim draw error: ' .. tostring(err))
