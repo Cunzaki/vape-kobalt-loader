@@ -305,7 +305,7 @@ if shared.vape then
 end
 shared.__kobaltGen = (shared.__kobaltGen or 0) + 1
 -- ?t= busts the raw.githubusercontent CDN cache, which otherwise serves a stale main for minutes after a push.
-shared.vapeLoader = "loadstring(game:HttpGet('https://raw.githubusercontent.com/Cunzaki/vape-kobalt-loader/main/local_loadstring.lua?t='..os.time(), true))()"
+shared.vapeLoader = "loadstring(game:HttpGet('https://raw.githubusercontent.com/Cunzaki/vape-kobalt-loader/7c9918d6de05be6e753274c081a16ad32fae0e93/local_loadstring.lua', true))()"
 
 local vape = loadstring(patchCompiledChunk(fetchAsset('guis/new.lua')), 'gui')()
 shared.vape = vape
