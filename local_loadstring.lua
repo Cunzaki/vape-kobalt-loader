@@ -1562,6 +1562,7 @@ local drawConn, fovCircle
 local marker = {}
 status = {}
 local shiftBar = {}
+local SHIFT_BAR_TICKS = 7
 
 local CLEAR_COLOUR = Color3.fromRGB(120, 230, 140)
 local WARN_COLOUR = Color3.fromRGB(240, 190, 90)
@@ -1874,7 +1875,7 @@ local function drawShiftBar(aim, y, radius)
 	shiftBar.cap.Filled = true
 	shiftBar.cap.Visible = true
 
-	for index = 1, shiftBar._ticks do
+	for index = 1, SHIFT_BAR_TICKS do
 		local tick = shiftBar['tick' .. index]
 		if tick then
 			local showTick = steps > 1 and index <= steps - 1
@@ -2134,8 +2135,7 @@ local function syncDrawings()
 			sq.Visible = false
 			shiftBar[key] = sq
 		end
-		shiftBar._ticks = 7
-		for index = 1, shiftBar._ticks do
+		for index = 1, SHIFT_BAR_TICKS do
 			local line = Drawing.new('Line')
 			line.Thickness = 1
 			line.Visible = false
@@ -2363,6 +2363,12 @@ syncDrawings()
 return relocated, SilentAim, status, ballistics, net
 end)()
 -- ===== Combat/GunMods.lua =====
+local relocated, Ballistics, loaded, store, GunMods = (function()
+
+local relocated, Ballistics, loaded, store, GunMods = (function()
+
+local relocated, Ballistics, loaded, store, GunMods = (function()
+
 local relocated, Ballistics, loaded, store, GunMods = (function()
 
 relocated = cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES.Systems
@@ -2609,8 +2615,20 @@ ready = true
 applyAll()
 return relocated, Ballistics, loaded, store, GunMods
 end)()
+return relocated, Ballistics, loaded, store, GunMods
+end)()
+return relocated, Ballistics, loaded, store, GunMods
+end)()
+return relocated, Ballistics, loaded, store, GunMods
+end)()
 -- ===== Combat/BulletTracers.lua =====
 local ballistics = (function()
+
+ballistics = (function()
+
+ballistics = (function()
+
+ballistics = (function()
 
 -- Bullet tracers that fly the bullet's real arc in real time.
 --
@@ -2971,7 +2989,19 @@ vape:Clean(function()
 end)
 return ballistics
 end)()
+return ballistics
+end)()
+return ballistics
+end)()
+return ballistics
+end)()
 -- ===== Combat/HitEffects.lua =====
+;(function()
+
+;(function()
+
+;(function()
+
 ;(function()
 
 -- Hit sounds and hit effects.
@@ -3284,7 +3314,16 @@ else
 	vape:CreateNotification('Hit Effects', 'HitMarker unavailable, hit sounds and effects inactive', 10, 'alert')
 end
 end)()
+end)()
+end)()
+end)()
 -- ===== Combat/HitConfirm.lua =====
+;(function()
+
+;(function()
+
+;(function()
+
 ;(function()
 
 -- Hit confirmation flash: draws a brief crosshair burst whenever a hit registers.
@@ -3387,7 +3426,16 @@ if WeaponService and WeaponService.HitMarker then
 	vape:Clean(WeaponService.HitMarker:Connect(flash))
 end
 end)()
+end)()
+end)()
+end)()
 -- ===== Render/SpreadIndicator.lua =====
+;(function()
+
+;(function()
+
+;(function()
+
 ;(function()
 
 -- Live spread circle: converts the weapon's current Hip/ADS spread angle to screen-space pixels
@@ -3475,7 +3523,16 @@ ShowWhenADS = SpreadIndicator:CreateToggle({
 	Tooltip = 'Show the circle while aiming down sights'
 })
 end)()
+end)()
+end)()
+end)()
 -- ===== Render/ViewmodelChanger.lua =====
+;(function()
+
+;(function()
+
+;(function()
+
 ;(function()
 
 -- Viewmodel changer: separate material, color, and transparency settings for the weapon
@@ -3761,7 +3818,16 @@ vape:Clean(restoreAll)
 -- groups exist.
 apply()
 end)()
+end)()
+end)()
+end)()
 -- ===== Blatant/MovementMods.lua =====
+local MovementConfig, MovementService, MovementMods = (function()
+
+local MovementConfig, MovementService, MovementMods = (function()
+
+local MovementConfig, MovementService, MovementMods = (function()
+
 local MovementConfig, MovementService, MovementMods = (function()
 
 local movementPackage = cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES.Systems.Gameplay.MovementSystem.SystemPackage
@@ -4005,8 +4071,20 @@ InstantDrop = MovementMods:CreateToggle({
 movementReady = true
 return MovementConfig, MovementService, MovementMods
 end)()
+return MovementConfig, MovementService, MovementMods
+end)()
+return MovementConfig, MovementService, MovementMods
+end)()
+return MovementConfig, MovementService, MovementMods
+end)()
 -- ===== Utility/Trolls.lua =====
 local Trolls = (function()
+
+Trolls = (function()
+
+Trolls = (function()
+
+Trolls = (function()
 
 local trollRelocated = cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES
 local trollMovement, trollCamera, moveRemote
@@ -4078,7 +4156,19 @@ TrollRate = Trolls:CreateSlider({
 })
 return Trolls
 end)()
+return Trolls
+end)()
+return Trolls
+end)()
+return Trolls
+end)()
 -- ===== Utility/MoveStateGovernor.lua =====
+local relocated, MovementConfig, loaded, status, stats, Governor, maxRate, ceiling = (function()
+
+local relocated, MovementConfig, loaded, status, stats, Governor, maxRate, ceiling = (function()
+
+local relocated, MovementConfig, loaded, status, stats, Governor, maxRate, ceiling = (function()
+
 local relocated, MovementConfig, loaded, status, stats, Governor, maxRate, ceiling = (function()
 
 relocated = cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES
@@ -4286,7 +4376,19 @@ shared.__kobaltMoveStateCeiling = ceiling
 shared.__kobaltMoveStateMaxRate = maxRate
 return relocated, MovementConfig, loaded, status, stats, Governor, maxRate, ceiling
 end)()
+return relocated, MovementConfig, loaded, status, stats, Governor, maxRate, ceiling
+end)()
+return relocated, MovementConfig, loaded, status, stats, Governor, maxRate, ceiling
+end)()
+return relocated, MovementConfig, loaded, status, stats, Governor, maxRate, ceiling
+end)()
 -- ===== Utility/RiskWatch.lua =====
+local loaded, status, STOCK, Dashboard = (function()
+
+local loaded, status, STOCK, Dashboard = (function()
+
+local loaded, status, STOCK, Dashboard = (function()
+
 local loaded, status, STOCK, Dashboard = (function()
 
 local relocated = cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES.Systems
@@ -4525,7 +4627,19 @@ DriftCheck = Dashboard:CreateToggle({Name = 'Config Drift', Default = true, Func
 ShowDetail = Dashboard:CreateToggle({Name = 'Console Output', Default = false, Function = function() end})
 return loaded, status, STOCK, Dashboard
 end)()
+return loaded, status, STOCK, Dashboard
+end)()
+return loaded, status, STOCK, Dashboard
+end)()
+return loaded, status, STOCK, Dashboard
+end)()
 -- ===== Utility/LootFilter.lua =====
+;(function()
+
+;(function()
+
+;(function()
+
 ;(function()
 
 local lootService, lootConfig, itemConfig
@@ -4650,7 +4764,16 @@ shared.__kobaltLootRarity = function(itemId)
 	return {id = itemId, weight = weightOf(itemId), rare = isRare(itemId), category = categoryOf(itemId)}
 end
 end)()
+end)()
+end)()
+end)()
 -- ===== Utility/AutoHeal.lua =====
+;(function()
+
+;(function()
+
+;(function()
+
 ;(function()
 
 --[[
@@ -4810,6 +4933,9 @@ pcall(function()
 		lastHit = os.clock()
 	end))
 end)
+end)()
+end)()
+end)()
 end)()
 ]==========]
 	gameScript = kobaltBuild
