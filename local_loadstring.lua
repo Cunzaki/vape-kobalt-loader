@@ -1371,15 +1371,17 @@ local function bodyGap(ent, part)
 	return math.max(half.X, half.Z) + SHIFT_HYSTERESIS
 end
 
--- Live state for the shift bar. found is the 1-based candidate that landed (0 = none); tested is how
--- many candidates were judged, so the bar can show the ones that were blocked.
+-- Live state for the shift bar. cells[i] is the verdict on candidate i ('ok', 'blocked', 'inside');
+-- found is the 1-based candidate that landed (0 = none) and past is how far beyond the wall it sits.
 local shiftPreview = {
 	at = 0,
 	steps = 4,
 	found = 0,
 	tested = 0,
 	blocked = false,
-	reason = nil
+	reason = nil,
+	cells = {},
+	past = 0
 }
 
 -- Why the last search gave up, for the status line. 'ok' and 'clear' need no note.
@@ -1388,19 +1390,39 @@ local SHIFT_REASON = {
 	noRoom = 'NO LINE  no room past wall',
 	blocked = 'NO LINE  no clear origin'
 }
--- How far past the wall the earliest candidate sits when the step would land inside the wall.
+-- Closest an origin may sit to the wall face, so it is out of the wall rather than inside it.
 local SHIFT_EDGE = 0.75
 
--- Candidates start Shift Distance past the wall on the solved arc and step Shift Distance further
--- toward the target, so the first try is the nearest origin to the shooter. A candidate must see the
--- target along a straight line and have a clear arc from there. Returns candidate, its 1-based index
--- and how many were judged; nil when nothing blocks the arc or no candidate works.
+local insideParams = OverlapParams.new()
+insideParams.FilterType = Enum.RaycastFilterType.Exclude
+
+-- Whether a point is buried in something solid. A candidate inside a wall passes every ray test (a ray
+-- that starts inside a part never hits it) yet is a nonsense place to claim a shot started.
+local function insideSolid(point, ignore)
+	insideParams.FilterDescendantsInstances = ignore
+	local store = shared.__kobaltPassThrough
+	local pass = store and store.original
+	for _, hit in workspace:GetPartBoundsInRadius(point, 0.6, insideParams) do
+		if hit.CanCollide and not collectionService:HasTag(hit, 'Glass') then
+			local ok, passes = true, false
+			if pass then ok, passes = pcall(pass, hit) end
+			if not (ok and passes) then return true end
+		end
+	end
+	return false
+end
+
+-- Looks for open space past the wall on the line to the target. Shift Steps origins are spread evenly
+-- from just outside the wall face to Shift Distance beyond it; the first one that is not inside the
+-- wall, sees the target and has a clear arc is taken, so the claimed origin is the nearest honest one.
+-- Returns candidate, its 1-based index, how many were judged, a reason, the per-candidate verdicts and
+-- how far past the wall it landed. nil when nothing blocks the arc or no candidate works.
 --
--- Cost: one arc walk for the wall, then up to Shift Steps candidates. This runs inside the FireServer
--- hook, so it stays bounded by the setting.
+-- Cost: one arc walk for the wall, then up to Shift Steps candidates, cheapest test first. This runs
+-- inside the FireServer hook, so it stays bounded by the settings.
 local function shiftOrigin(origin, part, frac, target, ent, stats)
-	local step = ShiftDistance.Value
-	if step <= 0 then return nil, nil, 0, 'off' end
+	local reach = ShiftDistance.Value
+	if reach <= 0 then return nil, nil, 0, 'off' end
 	local tests = ignoreList(part)
 	shiftParams.FilterDescendantsInstances = tests
 	local dir, lead = solveDirection(origin, part, frac, ent, stats)
@@ -1414,22 +1436,26 @@ local function shiftOrigin(origin, part, frac, target, ent, stats)
 	local unit = line / length
 	local gap = math.max(bodyGap(ent, part), 5)
 	local wallDist = math.max((wall - origin):Dot(unit), 0)
-	-- Candidates must sit between the wall and the target's body. When the target is closer behind the
-	-- wall than one step, the first try falls just past the wall instead of finding no room at all.
 	local first = wallDist + SHIFT_EDGE
 	local last = length - gap
 	if last <= first then return nil, nil, 0, 'noRoom' end
-	local tested = 0
-	for index = 1, ShiftSteps.Value do
-		local dist = math.clamp(wallDist + index * step, first, last)
-		tested = index
+	local count = math.max(ShiftSteps.Value, 1)
+	local span = math.max(reach - SHIFT_EDGE, 0)
+	local cells = {}
+	for index = 1, count do
+		local dist = math.min(first + (count > 1 and span * (index - 1) / (count - 1) or 0), last)
 		local candidate = origin + unit * dist
-		if segmentClear(candidate, target, tests) and pointReachable(candidate, ent, part, frac, stats) then
-			return candidate, index, index, 'ok'
+		local verdict = 'blocked'
+		if insideSolid(candidate, tests) then
+			verdict = 'inside'
+		elseif segmentClear(candidate, target, tests) and pointReachable(candidate, ent, part, frac, stats) then
+			verdict = 'ok'
 		end
+		cells[index] = verdict
+		if verdict == 'ok' then return candidate, index, index, 'ok', cells, dist - wallDist end
 		if dist >= last then break end
 	end
-	return nil, nil, tested, 'blocked'
+	return nil, nil, #cells, 'blocked', cells
 end
 
 local function installWeaponHooks()
@@ -1501,7 +1527,7 @@ local function installWeaponHooks()
 		-- direction is re-solved from the shifted origin so lead and drop still land on the target.
 		if not moved and OriginShift.Enabled and typeof(target) == 'Vector3' and shot.part.Parent
 			and not pointReachable(origin, shot.entity, shot.part, shot.frac, shot.stats) then
-			local candidate, index = shiftOrigin(origin, shot.part, shot.frac, target, shot.entity, shot.stats)
+			local candidate, index, _, _, cells, past = shiftOrigin(origin, shot.part, shot.frac, target, shot.entity, shot.stats)
 			if candidate then
 				local dir, point = solveDirection(candidate, shot.part, shot.frac, shot.entity, shot.stats)
 				if dir then
@@ -1512,7 +1538,7 @@ local function installWeaponHooks()
 					moved = {from = claimed, to = candidate}
 					shiftAt = os.clock()
 					shiftPreview.found, shiftPreview.tested, shiftPreview.steps = index, index, ShiftSteps.Value
-					shiftPreview.reason = 'ok'
+					shiftPreview.reason, shiftPreview.cells, shiftPreview.past = 'ok', cells, past
 				end
 			end
 		end
@@ -1596,7 +1622,7 @@ local drawConn, fovCircle
 local marker = {}
 status = {}
 local shiftBar = {}
-local SHIFT_BAR_TICKS = 7
+local SHIFT_BAR_CELLS = 8
 
 local CLEAR_COLOUR = Color3.fromRGB(120, 230, 140)
 local WARN_COLOUR = Color3.fromRGB(240, 190, 90)
@@ -1698,11 +1724,13 @@ local function updateShiftBarPreview()
 	if not camPos then return end
 	local origin = shotOrigin(camPos, camDir)
 	local target = currentPoint or pointOn(pick.entity, pick.part, pick.frac)
-	local _, index, tested, reason = shiftOrigin(origin, pick.part, pick.frac, target, pick.entity, weaponStats())
+	local _, index, tested, reason, cells, past = shiftOrigin(origin, pick.part, pick.frac, target, pick.entity, weaponStats())
 	shiftPreview.steps = ShiftSteps.Value
 	shiftPreview.found = index or 0
 	shiftPreview.tested = tested or 0
 	shiftPreview.reason = reason
+	shiftPreview.cells = cells or {}
+	shiftPreview.past = past or 0
 end
 
 -- Text and colour for the status line. nil hides it.
@@ -1830,80 +1858,83 @@ local function drawShiftBar(aim, y, radius)
 	pcall(updateShiftBarPreview)
 	local now = os.clock()
 	local fired = now - shiftAt < 0.65
-	local show = fired or shiftPreview.blocked
-	if not show then
+	if not (fired or shiftPreview.blocked) then
 		hideShiftBar()
 		return y
 	end
 
-	local w = ShiftBarWidth.Value
-	local h = ShiftBarHeight.Value
-	local x = aim.X - w / 2
-	y += 6
-
-	local trackC = colorHSV(ShiftTrackColor, 0.92)
-	local fillC = colorHSV(ShiftFillColor, 1)
-	local accentC = colorHSV(ShiftAccentColor, 1)
-	local glowC = colorHSV(ShiftGlowColor, 0.35)
-
-	-- The bar is the search: its start is the wall, each tick is one candidate origin, and the fill runs
-	-- to the candidate that landed. A full red bar means every candidate was blocked.
-	local steps = math.max(shiftPreview.steps, 1)
+	local width, height = ShiftBarWidth.Value, ShiftBarHeight.Value
+	local pad, gapPx = 3, 3
+	local count = math.clamp(shiftPreview.steps, 1, SHIFT_BAR_CELLS)
+	local cells = shiftPreview.cells
 	local found = shiftPreview.found
-	local tested = shiftPreview.tested
-	local none = found == 0
 	local flash = fired and math.clamp(1 - (now - shiftAt) / 0.65, 0, 1) or 0
-	local fillColour = none and BLOCKED_COLOUR or fillC:Lerp(accentC, flash)
-	local glowColour = none and BLOCKED_COLOUR or glowC:Lerp(accentC, 0.5 * flash)
-	local fillW = math.max(2, w * (none and 1 or found / steps))
+	local trackC = colorHSV(ShiftTrackColor, 1)
+	local armedC = colorHSV(ShiftFillColor, 1)
+	local accentC = colorHSV(ShiftAccentColor, 1)
+	local glowC = colorHSV(ShiftGlowColor, 1)
 
-	shiftBar.glow.Size = Vector2.new(w + 10, h + 8)
-	shiftBar.glow.Position = Vector2.new(x - 5, y - 4)
-	shiftBar.glow.Color = glowColour
-	shiftBar.glow.Filled = true
+	-- Readout above the pill: where the origin landed, or why nothing did.
+	local text, textColour
+	if found > 0 then
+		text, textColour = ('SHIFT  +%.1f studs'):format(shiftPreview.past), accentC:Lerp(Color3.new(1, 1, 1), flash * 0.5)
+	elseif SHIFT_REASON[shiftPreview.reason] then
+		text, textColour = SHIFT_REASON[shiftPreview.reason]:gsub('NO LINE  ', 'NO ORIGIN  '), BLOCKED_COLOUR
+	else
+		text, textColour = 'SHIFT  searching', armedC
+	end
+	local label = shiftBar.label
+	label.Text = text
+	label.Color = textColour
+	label.Position = Vector2.new(aim.X - label.TextBounds.X / 2, y + 4)
+	label.Visible = true
+
+	-- A pill of one cell per candidate origin, nearest the wall on the left. Landed cell glows in the
+	-- accent colour, cells that were tried and failed are red (amber when the spot was inside the wall),
+	-- the rest are dim until the search reaches them.
+	local top = y + 4 + 16
+	local totalH = height + pad * 2
+	local x = aim.X - width / 2
+	local halo = found > 0 and accentC or (shiftPreview.tested > 0 and BLOCKED_COLOUR or glowC)
+
+	shiftBar.glow.Size = Vector2.new(width + 6, totalH + 6)
+	shiftBar.glow.Position = Vector2.new(x - 3, top - 3)
+	shiftBar.glow.Color = halo
+	shiftBar.glow.Transparency = 0.18 + 0.5 * (1 - flash)
 	shiftBar.glow.Visible = true
 
-	shiftBar.track.Size = Vector2.new(w, h)
-	shiftBar.track.Position = Vector2.new(x, y)
+	shiftBar.track.Size = Vector2.new(width, totalH)
+	shiftBar.track.Position = Vector2.new(x, top)
 	shiftBar.track.Color = trackC
-	shiftBar.track.Filled = true
+	shiftBar.track.Transparency = 0.92
 	shiftBar.track.Visible = true
 
-	shiftBar.fill.Size = Vector2.new(fillW, h - 2)
-	shiftBar.fill.Position = Vector2.new(x + 1, y + 1)
-	shiftBar.fill.Color = fillColour
-	shiftBar.fill.Filled = true
-	shiftBar.fill.Visible = true
-
-	shiftBar.cap.Size = Vector2.new(2, h + 2)
-	shiftBar.cap.Position = Vector2.new(x + fillW - 1, y - 1)
-	shiftBar.cap.Color = accentC:Lerp(Color3.new(1, 1, 1), fired and 0.35 or 0.6)
-	shiftBar.cap.Filled = true
-	shiftBar.cap.Visible = true
-
-	for index = 1, SHIFT_BAR_TICKS do
-		local tick = shiftBar['tick' .. index]
-		if tick then
-			local showTick = index < steps
-			tick.Visible = showTick
-			if showTick then
-				local tx = x + (w * index / steps)
+	local cellW = (width - pad * 2 - gapPx * (count - 1)) / count
+	for index = 1, SHIFT_BAR_CELLS do
+		local cell = shiftBar['cell' .. index]
+		if cell then
+			cell.Visible = index <= count
+			if index <= count then
+				local verdict = cells[index]
 				local colour
-				if index == found then
-					colour = accentC
-				elseif index < found or (none and index <= tested) then
+				if verdict == 'ok' then
+					colour = accentC:Lerp(Color3.new(1, 1, 1), flash * 0.45)
+				elseif verdict == 'blocked' then
 					colour = BLOCKED_COLOUR
+				elseif verdict == 'inside' then
+					colour = WARN_COLOUR
 				else
-					colour = trackC:Lerp(Color3.new(0, 0, 0), 0.35)
+					colour = trackC:Lerp(armedC, 0.22)
 				end
-				tick.From = Vector2.new(tx, y - 1)
-				tick.To = Vector2.new(tx, y + h + 1)
-				tick.Color = colour
+				cell.Size = Vector2.new(math.max(cellW, 2), height)
+				cell.Position = Vector2.new(x + pad + (index - 1) * (cellW + gapPx), top + pad)
+				cell.Color = colour
+				cell.Transparency = verdict and 1 or 0.55
 			end
 		end
 	end
 
-	return y + h + 8
+	return top + totalH + 6
 end
 
 -- The same pick a shot would make right now, solved the same way, so the marker, snapline and
@@ -2142,18 +2173,25 @@ local function syncDrawings()
 	end
 
 	if ShiftBar and ShiftBar.Enabled and OriginShift and OriginShift.Enabled and not shiftBar.track then
-		for _, key in {'glow', 'track', 'fill', 'cap'} do
+		for _, key in {'glow', 'track'} do
 			local sq = Drawing.new('Square')
 			sq.Filled = true
 			sq.Visible = false
 			shiftBar[key] = sq
 		end
-		for index = 1, SHIFT_BAR_TICKS do
-			local line = Drawing.new('Line')
-			line.Thickness = 1
-			line.Visible = false
-			shiftBar['tick' .. index] = line
+		for index = 1, SHIFT_BAR_CELLS do
+			local sq = Drawing.new('Square')
+			sq.Filled = true
+			sq.Visible = false
+			shiftBar['cell' .. index] = sq
 		end
+		local text = Drawing.new('Text')
+		text.Size = 12
+		text.Center = false
+		text.Outline = true
+		text.Transparency = 1
+		text.Visible = false
+		shiftBar.label = text
 	elseif not (ShiftBar and ShiftBar.Enabled) and shiftBar.track then
 		for _, obj in shiftBar do
 			pcall(function() obj:Remove() end)
@@ -2249,24 +2287,24 @@ OriginShift = SilentAim:CreateToggle({
 ShiftDistance = SilentAim:CreateSlider({
 	Name = 'Shift Distance',
 	Min = 1,
-	Max = 20,
+	Max = 40,
 	Default = 6,
 	Decimal = 10,
 	Suffix = ' studs',
-	Tooltip = 'How far past the wall the first try starts; each later try steps this far again toward the target'
+	Tooltip = 'How far past the wall the origin may go. Thicker walls need more'
 })
 ShiftSteps = SilentAim:CreateSlider({
 	Name = 'Shift Steps',
 	Min = 1,
 	Max = 8,
 	Default = 4,
-	Tooltip = 'How many points along the firing line to try before giving up'
+	Tooltip = 'How many origins to test between the wall face and Shift Distance past it'
 })
 ShiftBar = SilentAim:CreateToggle({
 	Name = 'Shift Bar',
 	Default = true,
 	Function = syncDrawings,
-	Tooltip = 'Animated bar under the status text while origin shift is searching or fires'
+	Tooltip = 'One cell per tested origin: red blocked, amber inside the wall, accent where it landed'
 })
 ShiftBarWidth = SilentAim:CreateSlider({
 	Name = 'Bar Width',
@@ -2827,14 +2865,20 @@ local function fly(origin, dir, v0, drag, hint)
 	v0 = type(v0) == 'number' and v0 > 1 and v0 or 2222
 	drag = type(drag) == 'number' and drag or 0
 
-	local endT, endPos, hitPart = walkArc(origin, dir, v0, drag, hint and hint.wallbang)
-	if not hitPart and not MissTracers.Enabled then return end
+	-- A tracer must always appear. A walk that errors falls back to a plain flight to the weapon's
+	-- range, and a shot that hits nothing is still drawn (faintly) rather than skipped.
+	local okWalk, endT, endPos, hitPart = pcall(walkArc, origin, dir, v0, drag, hint and hint.wallbang)
+	if not okWalk then
+		endT, endPos, hitPart = 0.6, nil, nil
+		endPos = ballistics.position(origin, dir, v0, drag, endT)
+	end
 
 	local orange = hint and hint.orange
-	local color = orange and Color3.fromRGB(255, 150, 40) or tracerColour(hitPart and 1 or 0.4)
-	local core = (CoreWidth.Value or 3) / 100 * (hitPart and 1 or 0.5)
-	local glow = (GlowWidth.Value or 8) / 100 * (hitPart and 1 or 0.5)
-	local life = (FadeTime.Value or 4) / 10 * (hitPart and 1 or 0.6)
+	local color = orange and Color3.fromRGB(255, 150, 40) or tracerColour(hitPart and 1 or (MissTracers.Enabled and 1 or 0.4))
+	local faint = (hitPart or MissTracers.Enabled) and 1 or 0.5
+	local core = (CoreWidth.Value or 3) / 100 * faint
+	local glow = (GlowWidth.Value or 8) / 100 * faint
+	local life = (FadeTime.Value or 4) / 10 * (hitPart and 1 or (MissTracers.Enabled and 1 or 0.6))
 	if orange then core, glow, life = 0.06, 0.18, 0.8 end
 
 	local function pointAt(t)
@@ -2938,7 +2982,7 @@ FadeTime = BulletTracers:CreateSlider({
 })
 MissTracers = BulletTracers:CreateToggle({
 	Name = 'Miss Tracers',
-	Tooltip = 'Show a faint tracer when the shot hits nothing'
+	Tooltip = 'Draw misses at full strength instead of faint'
 })
 
 local lastDraw = 0
