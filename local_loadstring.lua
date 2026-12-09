@@ -673,7 +673,6 @@ local wallbangUntil = 0
 -- Last time origin shift actually rewrote a payload. The status line reads it; without it there is
 -- no way to tell an armed shift from one that is being applied.
 local shiftAt = 0
-local lastShiftStep, lastShiftSteps = 0, 0
 local lockedTarget, lockedUntil = nil, 0
 local rollUntil, rollPass = 0, false
 -- A Default = true toggle runs its Function during creation, before the local it is being
@@ -756,9 +755,11 @@ local collectionService = game:GetService('CollectionService')
 local clearParams = RaycastParams.new()
 clearParams.FilterType = Enum.RaycastFilterType.Exclude
 
-local function segmentClear(from, to, ignore, solid)
+-- The first hit a bullet (or, with solid, a body) stops at on the way from `from` to `to`; nil when the
+-- line is clear. Running out of pass-through budget counts as blocked, reported at `from`.
+local function segmentBlocker(from, to, ignore, solid)
 	local offset = to - from
-	if offset.Magnitude < 0.05 then return true end
+	if offset.Magnitude < 0.05 then return nil end
 	local store = shared.__kobaltPassThrough
 	local pass = store and store.original
 	local list = table.clone(ignore or shiftParams.FilterDescendantsInstances)
@@ -768,16 +769,20 @@ local function segmentClear(from, to, ignore, solid)
 	for _ = 1, 8 do
 		params.FilterDescendantsInstances = list
 		local hit = workspace:Raycast(from, to - from, params)
-		if not hit then return true end
+		if not hit then return nil end
 		local passes = not solid and collectionService:HasTag(hit.Instance, 'Glass')
 		if not passes and not solid and pass then
 			local ok, value = pcall(pass, hit.Instance)
 			passes = ok and value
 		end
-		if not passes then return false end
+		if not passes then return hit end
 		list[#list + 1] = hit.Instance
 	end
-	return false
+	return {Position = from}
+end
+
+local function segmentClear(from, to, ignore, solid)
+	return segmentBlocker(from, to, ignore, solid) == nil
 end
 
 -- What the game's own bullet walk ignores. stepSegment casts against BallisticsFx.excludeList: its
@@ -1297,22 +1302,26 @@ local function maxFlight(stats, v0, drag)
 	return math.min(limit, 4)
 end
 
-local function arcClear(origin, dir, stats, distance)
-	if not (ballistics and ballistics.position) then return true end
+-- Walks the solved arc the way both simulations do. Returns nil when it reaches `distance` clear (or
+-- cannot be evaluated), false when the flight is longer than the shot can last, and otherwise the
+-- point where the arc is stopped.
+local function arcStop(origin, dir, stats, distance)
+	if not (ballistics and ballistics.position) then return nil end
 	local v0 = (stats and type(stats.v0) == 'number' and stats.v0 > 1) and stats.v0 or FALLBACK_SPEED
 	local drag = (stats and type(stats.drag) == 'number') and stats.drag or 0
 	local total = flightTime(stats, distance)
-	if type(total) ~= 'number' or total ~= total or total <= 0 then return true end
+	if type(total) ~= 'number' or total ~= total or total <= 0 then return nil end
 	if total > maxFlight(stats, v0, drag) + 1e-3 then return false end
 	local steps = math.clamp(math.ceil(total / ARC_SLICE), ARC_MIN_STEPS, ARC_MAX_STEPS)
 	local previous = origin
 	for step = 1, steps do
 		local ok, point = pcall(ballistics.position, origin, dir, v0, drag, total * step / steps)
-		if not (ok and typeof(point) == 'Vector3') then return true end
-		if not segmentClear(previous, point) then return false end
+		if not (ok and typeof(point) == 'Vector3') then return nil end
+		local hit = segmentBlocker(previous, point)
+		if hit then return hit.Position end
 		previous = point
 	end
-	return true
+	return nil
 end
 
 -- Whether a shot leaving `origin` along its solved arc reaches the aim point unobstructed.
@@ -1320,7 +1329,7 @@ local function pointReachable(origin, ent, part, frac, stats)
 	shiftParams.FilterDescendantsInstances = ignoreList(part)
 	local dir, lead = solveDirection(origin, part, frac, ent, stats)
 	if not dir then return false end
-	return arcClear(origin, dir, stats, (lead - origin).Magnitude)
+	return arcStop(origin, dir, stats, (lead - origin).Magnitude) == nil
 end
 
 -- Picks what to shoot at when the chosen point is behind cover. With Auto aim, first any other
@@ -1346,9 +1355,9 @@ local function resolveBlocked(origin, ent, part, frac, stats)
 	return nil
 end
 
--- Where to claim the shot started when it cannot leave from your muzzle. Walks back along the
--- firing line from the aim point in Shift Distance steps, up to Shift Steps, and takes the first
--- origin with a clear arc: the closest one to you that the server's replay can carry to the target.
+-- Where to claim the shot started when it cannot leave from your muzzle. Starts just past the wall
+-- the arc hits and steps toward the target, up to Shift Steps, and takes the first origin with a
+-- clear line and arc: the closest one to you that the server's replay can carry to the target.
 --
 -- Two limits keep a through-wall shot as unremarkable as it can be. The origin never lands inside
 -- the target's own body -- one touching a player is not a hidden wallbang, it reads as a teleport --
@@ -1362,40 +1371,49 @@ local function bodyGap(ent, part)
 	return math.max(half.X, half.Z) + SHIFT_HYSTERESIS
 end
 
--- Live preview for the shift bar (throttled; matches shiftOrigin's step loop).
+-- Live state for the shift bar. found is the 1-based candidate that landed (0 = none); tested is how
+-- many candidates were judged, so the bar can show the ones that were blocked.
 local shiftPreview = {
 	at = 0,
 	steps = 4,
 	found = 0,
-	scan = 0,
-	blocked = false,
-	fireAt = 0,
-	fireStep = 0
+	tested = 0,
+	blocked = false
 }
 
--- Steps up to 8 positions along the firing line, each judged by arcClear (up to 20 slices with up
--- to 8 rays each). Only blocked shots pay it, but it is the most expensive thing on the shot path.
--- ponytail: fixed-count linear scan, no pruning; upgrade path is a single raycast to the first
--- blocking part and starting the search just past it.
+-- Candidates start Shift Distance past the wall on the solved arc and step Shift Distance further
+-- toward the target, so the first try is the nearest origin to the shooter. A candidate must see the
+-- target along a straight line and have a clear arc from there. Returns candidate, its 1-based index
+-- and how many were judged; nil when nothing blocks the arc or no candidate works.
+--
+-- Cost: one arc walk for the wall, then up to Shift Steps candidates. This runs inside the FireServer
+-- hook, so it stays bounded by the setting.
 local function shiftOrigin(origin, part, frac, target, ent, stats)
 	local step = ShiftDistance.Value
-	if step <= 0 then return nil end
-	local gap = math.max(bodyGap(ent, part), 5)
-	local range = stats and type(stats.range) == 'number' and stats.range or nil
+	if step <= 0 then return nil, nil, 0 end
+	local tests = ignoreList(part)
+	shiftParams.FilterDescendantsInstances = tests
+	local dir, lead = solveDirection(origin, part, frac, ent, stats)
+	if not dir then return nil, nil, 0 end
+	local wall = arcStop(origin, dir, stats, (lead - origin).Magnitude)
+	if typeof(wall) ~= 'Vector3' then return nil, nil, 0 end
 	local line = target - origin
 	local length = line.Magnitude
-	if length < gap + 1 then return nil end
+	if length < 1 then return nil, nil, 0 end
 	local unit = line / length
+	local gap = math.max(bodyGap(ent, part), 5)
+	local wallDist = math.max((wall - origin):Dot(unit), 0)
+	local tested = 0
 	for index = 1, ShiftSteps.Value do
-		local back = index * step
-		if back > length - gap or (range and back > range) then break end
-		local candidate = target - unit * back
-		if not canSee(candidate, part, target) and pointReachable(candidate, ent, part, frac, stats) then
-			lastShiftStep, lastShiftSteps = index, ShiftSteps.Value
-			return candidate
+		local dist = wallDist + index * step
+		if dist > length - gap then break end
+		tested = index
+		local candidate = origin + unit * dist
+		if segmentClear(candidate, target, tests) and pointReachable(candidate, ent, part, frac, stats) then
+			return candidate, index, index
 		end
 	end
-	return nil
+	return nil, nil, tested
 end
 
 local function installWeaponHooks()
@@ -1467,7 +1485,7 @@ local function installWeaponHooks()
 		-- direction is re-solved from the shifted origin so lead and drop still land on the target.
 		if not moved and OriginShift.Enabled and typeof(target) == 'Vector3' and shot.part.Parent
 			and not pointReachable(origin, shot.entity, shot.part, shot.frac, shot.stats) then
-			local candidate = shiftOrigin(origin, shot.part, shot.frac, target, shot.entity, shot.stats)
+			local candidate, index = shiftOrigin(origin, shot.part, shot.frac, target, shot.entity, shot.stats)
 			if candidate then
 				local dir, point = solveDirection(candidate, shot.part, shot.frac, shot.entity, shot.stats)
 				if dir then
@@ -1477,8 +1495,7 @@ local function installWeaponHooks()
 					-- from must be the real muzzle (v154), not the shifted origin — see base position hook.
 					moved = {from = claimed, to = candidate}
 					shiftAt = os.clock()
-					shiftPreview.fireAt = shiftAt
-					shiftPreview.fireStep = lastShiftStep
+					shiftPreview.found, shiftPreview.tested, shiftPreview.steps = index, index, ShiftSteps.Value
 				end
 			end
 		end
@@ -1647,51 +1664,27 @@ local function updateShiftBarPreview()
 	if not (pick and pick.part and pick.part.Parent and not pick.stickyOnly) then return end
 	if aimStatus.clear then return end
 
+	-- The bar holds the shot that just fired for a moment, so it shows what happened, not a new search.
 	local now = os.clock()
 	if now - shiftAt < 0.65 then
 		shiftPreview.blocked = true
-		shiftPreview.steps = lastShiftSteps > 0 and lastShiftSteps or ShiftSteps.Value
-		shiftPreview.found = lastShiftStep > 0 and lastShiftStep or shiftPreview.found
-		shiftPreview.scan = shiftPreview.found
 		return
 	end
-
 	if now - shiftPreview.at < SHIFT_PREVIEW_INTERVAL then
 		shiftPreview.blocked = true
 		return
 	end
 	shiftPreview.at = now
+	shiftPreview.blocked = true
 
 	local camPos, camDir = aimRay()
 	if not camPos then return end
 	local origin = shotOrigin(camPos, camDir)
-	local stats = weaponStats()
 	local target = currentPoint or pointOn(pick.entity, pick.part, pick.frac)
-	local step = ShiftDistance.Value
-	if step <= 0 then return end
-
-	local gap = math.max(bodyGap(pick.entity, pick.part), 5)
-	local length = (target - origin).Magnitude
-	local range = stats and type(stats.range) == 'number' and stats.range or nil
-	if length < gap + 1 then return end
-
-	local unit = (target - origin).Unit
-	local steps = ShiftSteps.Value
-	shiftPreview.steps = steps
-	shiftPreview.found = 0
-	shiftPreview.scan = 0
-	shiftPreview.blocked = true
-
-	for index = 1, steps do
-		shiftPreview.scan = index
-		local back = index * step
-		if back > length - gap or (range and back > range) then break end
-		local candidate = target - unit * back
-		if not canSee(candidate, pick.part, target) and pointReachable(candidate, pick.entity, pick.part, pick.frac, stats) then
-			shiftPreview.found = index
-			break
-		end
-	end
+	local _, index, tested = shiftOrigin(origin, pick.part, pick.frac, target, pick.entity, weaponStats())
+	shiftPreview.steps = ShiftSteps.Value
+	shiftPreview.found = index or 0
+	shiftPreview.tested = tested or 0
 end
 
 -- Text and colour for the status line. nil hides it.
@@ -1703,6 +1696,7 @@ local function aimState()
 	if OriginShift.Enabled then
 		-- Says whether the last blocked shot actually moved, not just that the option is on.
 		if os.clock() - shiftAt < 0.6 then return 'NO LINE  shifted', WARN_COLOUR end
+		if shiftPreview.tested > 0 and shiftPreview.found == 0 then return 'NO LINE  no clear origin', BLOCKED_COLOUR end
 		return 'NO LINE  shift armed', WARN_COLOUR
 	end
 	if wallbangActive then return 'NO LINE  wallbang', WARN_COLOUR end
@@ -1832,28 +1826,20 @@ local function drawShiftBar(aim, y, radius)
 	local accentC = colorHSV(ShiftAccentColor, 1)
 	local glowC = colorHSV(ShiftGlowColor, 0.35)
 
+	-- The bar is the search: its start is the wall, each tick is one candidate origin, and the fill runs
+	-- to the candidate that landed. A full red bar means every candidate was blocked.
 	local steps = math.max(shiftPreview.steps, 1)
 	local found = shiftPreview.found
-	local scan = math.max(shiftPreview.scan, 1)
-	local pulse = 0.55 + 0.45 * math.sin(now * 10)
-
-	local frac
-	if fired then
-		local step = lastShiftStep > 0 and lastShiftStep or shiftPreview.fireStep
-		step = math.max(step, 1)
-		frac = step / steps
-		local flash = math.clamp(1 - (now - shiftAt) / 0.65, 0, 1)
-		fillC = fillC:Lerp(accentC, flash)
-		glowC = glowC:Lerp(accentC, 0.5 * flash)
-	else
-		frac = found > 0 and (found / steps) or (scan / steps) * (0.35 + 0.65 * pulse)
-	end
-	frac = math.clamp(frac, 0.04, 1)
-	local fillW = math.max(2, w * frac)
+	local tested = shiftPreview.tested
+	local none = found == 0
+	local flash = fired and math.clamp(1 - (now - shiftAt) / 0.65, 0, 1) or 0
+	local fillColour = none and BLOCKED_COLOUR or fillC:Lerp(accentC, flash)
+	local glowColour = none and BLOCKED_COLOUR or glowC:Lerp(accentC, 0.5 * flash)
+	local fillW = math.max(2, w * (none and 1 or found / steps))
 
 	shiftBar.glow.Size = Vector2.new(w + 10, h + 8)
 	shiftBar.glow.Position = Vector2.new(x - 5, y - 4)
-	shiftBar.glow.Color = glowC
+	shiftBar.glow.Color = glowColour
 	shiftBar.glow.Filled = true
 	shiftBar.glow.Visible = true
 
@@ -1865,7 +1851,7 @@ local function drawShiftBar(aim, y, radius)
 
 	shiftBar.fill.Size = Vector2.new(fillW, h - 2)
 	shiftBar.fill.Position = Vector2.new(x + 1, y + 1)
-	shiftBar.fill.Color = fillC
+	shiftBar.fill.Color = fillColour
 	shiftBar.fill.Filled = true
 	shiftBar.fill.Visible = true
 
@@ -1878,14 +1864,21 @@ local function drawShiftBar(aim, y, radius)
 	for index = 1, SHIFT_BAR_TICKS do
 		local tick = shiftBar['tick' .. index]
 		if tick then
-			local showTick = steps > 1 and index <= steps - 1
+			local showTick = index < steps
 			tick.Visible = showTick
 			if showTick then
 				local tx = x + (w * index / steps)
-				local lit = found > 0 and index <= found or (found == 0 and index <= scan)
+				local colour
+				if index == found then
+					colour = accentC
+				elseif index < found or (none and index <= tested) then
+					colour = BLOCKED_COLOUR
+				else
+					colour = trackC:Lerp(Color3.new(0, 0, 0), 0.35)
+				end
 				tick.From = Vector2.new(tx, y - 1)
 				tick.To = Vector2.new(tx, y + h + 1)
-				tick.Color = lit and fillC:Lerp(accentC, 0.35) or trackC:Lerp(Color3.new(0, 0, 0), 0.35)
+				tick.Color = colour
 			end
 		end
 	end
@@ -2240,7 +2233,7 @@ ShiftDistance = SilentAim:CreateSlider({
 	Default = 6,
 	Decimal = 10,
 	Suffix = ' studs',
-	Tooltip = 'How far past the cover the first try starts; later tries step by this again'
+	Tooltip = 'How far past the wall the first try starts; each later try steps this far again toward the target'
 })
 ShiftSteps = SilentAim:CreateSlider({
 	Name = 'Shift Steps',
@@ -4816,6 +4809,7 @@ end)()
 	if writefile then pcall(writefile, 'newvape/games/116409709288055.lua', kobaltBuild) end
 end
 
+local gameScriptFailed = false
 if gameScript then
 	-- A throw anywhere in the game script used to skip vape:Load() below, so the profile never loaded,
 	-- nothing ever saved and toggles looked dead. Contain it and say what broke instead.
@@ -4825,9 +4819,18 @@ if gameScript then
 		ok, runErr = xpcall(chunk, debug.traceback)
 	end
 	if not ok then
+		gameScriptFailed = true
 		warn('[KOBALT] game script failed: '..tostring(runErr))
 		vape:CreateNotification('KOBALT', 'Game script error, see console: '..tostring(runErr):match('[^\n]*'), 30, 'alert')
 	end
+end
+
+-- A session whose game script failed has no KOBALT modules, and vape:Save() writes every module it has, so
+-- each autosave (and the save in Uninject) rewrote the profile without the KOBALT settings. Keep the saved
+-- profile as it was for that session; the next good load restores the settings.
+if gameScriptFailed then
+	vape.Save = function() end
+	vape:CreateNotification('KOBALT', 'Profile autosave paused: the KOBALT build failed to load. Fix the build and reload.', 30, 'alert')
 end
 
 vape.Init = nil
