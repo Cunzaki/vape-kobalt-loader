@@ -395,12 +395,6 @@ do
 			hooked = hookfunction(probe.FireServer, function(self, ...)
 				local active = shared.__kobaltRemoteFilters
 				local filter = active and active[self]
-				-- The origin holder lives in shared because this hook outlives the generation that
-				-- installed it; a captured kobalt would be the previous generation's table.
-				if shared.__kobaltShot then
-					-- Stale walk state from a previous shot; filters do not take this as an argument.
-					shared.__kobaltShot.pendingOrigin = nil
-				end
 				if filter then
 					local allowed, verdict = pcall(filter, self, ...)
 					if allowed and verdict == false then return end
@@ -428,11 +422,6 @@ do
 				if getnamecallmethod() == 'FireServer' then
 					local active = shared.__kobaltRemoteFilters
 					local filter = active and active[self]
-					-- Consumed on every FireServer, filter or not: a stale origin would otherwise be
-					-- picked up by whatever position() call happened to run next.
-					if shared.__kobaltShot then
-						shared.__kobaltShot.pendingOrigin = nil
-					end
 					if filter then
 						local allowed, verdict = pcall(filter, self, ...)
 						if allowed and verdict == false then return end
@@ -486,18 +475,6 @@ do
 		-- Set by the modules. aimSolve(dir) returns a replacement direction, or nil to leave the
 		-- shot alone. noSpread / noDrop are plain flags.
 		kobalt.aimSolve = nil
-		-- Set together with aimSolve when SilentAim moves a shot's origin. fireOne builds the walk
-		-- this same frame, so the first position() call with the real origin claims it: that one
-		-- and every later call this frame are walked from the shifted point, the same point
-		-- WeaponFire sends. base.lua owns it because Ballistics.position is the only shared
-		-- chokepoint between the payload and the claim. Held in shared: the remote hook outlives
-		-- the generation that installed it and has to read the current one.
-		local shot = shared.__kobaltShot
-		if not shot then
-			shot = {}
-			shared.__kobaltShot = shot
-		end
-		shot.pendingOrigin = nil
 		kobalt.noSpread = false
 		kobalt.noDrop = false
 		-- SilentAim solves bullet drop itself, from the same Ballistics the server replays. A drop-free
@@ -529,22 +506,6 @@ do
 		end
 
 		ballistics.position = function(origin, dir, v0, drag, t)
-			-- A solved shot that moved its origin: the client walk must start where the claim says
-			-- it started, or the server rejects a hit the walk never claimed. Every consumer of this
-			-- table (the walk, BulletTracers) then follows the same path.
-			local pending = shot.pendingOrigin
-			if pending then
-				if typeof(origin) == 'Vector3' and (origin - pending.from).Magnitude < 0.02 then
-					-- The shot's own origin. The rest of this frame walks from the shifted point,
-					-- including the muzzle-LOS ray in third person so the claim and the walk agree.
-					pending.from = pending.to
-					origin = pending.to
-				elseif pending.from == pending.to and (origin - pending.to).Magnitude > 0.02 then
-					-- A different point on a path already shifted once: something else is still
-					-- walking the real muzzle. Let it go rather than distort an unrelated arc.
-					shot.pendingOrigin = nil
-				end
-			end
 			if not dropOff() then
 				return store.position(origin, dir, v0, drag, t)
 			end
@@ -642,7 +603,7 @@ local relocated, SilentAim, status, ballistics, net = (function()
 	The origin is the other half, and the old version got it wrong. fireOne captures one origin
 	(v154) and uses it for both the WeaponFire payload (:1417) and the bullet walk that produces
 	the WeaponHit claim (:1526). Moving only the payload left the walk at the real muzzle, so the
-	shot claimed nothing. Origin Shift now moves both -- see the section header further down.
+	shot claimed nothing.
 ]]
 
 -- No cloneref: require caches per instance, and Hitbox is hooked, so this has to resolve to the
@@ -661,18 +622,11 @@ pcall(function() vehicleService = require(relocated.Gameplay.VehicleSystem.Syste
 ballistics = kobalt.ballistics
 
 local FALLBACK_SPEED = 2222
-local SilentAim, Target, Range, MaxAngle, HitChance, Wallbang, AimPart, VisibleOnly
-local OriginShift, ShiftDistance, ShiftSteps
-local ShiftBar
+local SilentAim, Target, Range, MaxAngle, HitChance, AimPart, VisibleOnly
 local Priority, Sticky
 local FovCircle, FovColor, FollowMouse, StatusText, Marker, MarkerColor, Snapline, Debug
 
 local currentTarget, currentPoint, currentDist
--- Wallbang's pass-through only applies to a shot that could not be resolved any other way.
-local wallbangUntil = 0
--- Last time origin shift actually rewrote a payload. The status line reads it; without it there is
--- no way to tell an armed shift from one that is being applied.
-local shiftAt = 0
 local lockedTarget, lockedUntil = nil, 0
 local rollUntil, rollPass = 0, false
 -- A Default = true toggle runs its Function during creation, before the local it is being
@@ -959,65 +913,14 @@ local function eligible(ent)
 end
 
 -- ── Target motion ────────────────────────────────────────────────────────────
--- The replicated AssemblyLinearVelocity of another player lags and steps, so the last third of a
--- second of the root's position is kept and blended in. A target that is airborne also keeps falling
--- under workspace gravity while the bullet is in flight, which a constant-velocity lead misses.
-local motion = setmetatable({}, {__mode = 'k'})
-
-local function trackMotion(ent)
-	local root = ent.RootPart
-	if not (root and root.Parent) then return end
-	local now = os.clock()
-	local samples = motion[ent]
-	if not samples then
-		samples = {}
-		motion[ent] = samples
-	end
-	local last = samples[#samples]
-	if last and now - last.t < 0.015 then return end
-	samples[#samples + 1] = {t = now, p = root.Position}
-	while #samples > 1 and now - samples[1].t > 0.35 do
-		table.remove(samples, 1)
-	end
-end
-
--- Returns velocity and whether the target is in the air.
+-- Velocity used for the lead. Vertical speed only counts while the target is really in the air:
+-- a grounded target's vertical component is animation noise and would aim over or under it.
 local function motionOf(ent)
-	local root = ent.RootPart
-	local velocity = root.AssemblyLinearVelocity
-	local samples = motion[ent]
-	if samples and #samples >= 3 then
-		local first, last = samples[1], samples[#samples]
-		local span = last.t - first.t
-		if span > 0.08 and os.clock() - last.t < 0.2 then
-			velocity = (velocity + (last.p - first.p) / span) * 0.5
-		end
+	local velocity = ent.RootPart.AssemblyLinearVelocity
+	if math.abs(velocity.Y) < 4 then
+		velocity = Vector3.new(velocity.X, 0, velocity.Z)
 	end
-	local airborne = false
-	local humanoid = ent.Humanoid
-	if humanoid then
-		local ok, floor = pcall(function() return humanoid.FloorMaterial end)
-		airborne = ok and floor == Enum.Material.Air
-	end
-	-- FloorMaterial reads Air on ladders, vehicles and some custom movement states, and projecting a fall
-	-- from there aims far below a target that is not falling. Only a real vertical speed counts as air.
-	if airborne and math.abs(velocity.Y) < 4 then airborne = false end
-	if not airborne then velocity = Vector3.new(velocity.X, 0, velocity.Z) end
-	return velocity, airborne
-end
-
--- The game's gravity constant, read back from its own Ballistics: position at t = 1 with no speed.
-local gravityCache
-local function gravityConst()
-	if gravityCache then return gravityCache end
-	local source = kobalt.ballisticsOriginal and kobalt.ballisticsOriginal.position
-	if source then
-		local ok, point = pcall(source, Vector3.zero, Vector3.new(0, 0, 1), 0, 0, 1)
-		if ok and typeof(point) == 'Vector3' and point.Y < 0 then
-			gravityCache = -2 * point.Y
-		end
-	end
-	return gravityCache
+	return velocity
 end
 
 -- Collects every eligible enemy with the numbers each priority mode needs, so the scan walks the
@@ -1026,7 +929,7 @@ end
 local function candidates(origin, aimDir)
 	local limit = math.rad(MaxAngle.Value / 2)
 	local range = aimRange()
-	local needVision = VisibleOnly.Enabled and not Wallbang.Enabled
+	local needVision = VisibleOnly.Enabled
 	local found = {}
 	local stats = weaponStats()
 	if AimPart.Value ~= 'Auto' then stats = nil end
@@ -1035,7 +938,6 @@ local function candidates(origin, aimDir)
 		if not eligible(ent) then continue end
 		local part, frac, clear = aimPart(ent, origin, stats)
 		if not part then continue end
-		trackMotion(ent)
 
 		local point = pointOn(ent, part, frac)
 		local offset = point - origin
@@ -1207,49 +1109,17 @@ end
 
 -- ── Solver ───────────────────────────────────────────────────────────────────
 
--- Solves the shot the way the game's own arc is built. Ballistics.position puts the bullet at
---   origin + dir * dist(v0, drag, t) - (0, G t^2 / 2, 0)
--- so a bullet reaches a point P at time t exactly when dir points at P raised by G t^2 / 2 and t is the
--- time to cover that raised distance. The target is where it will be at that same t, so the lead and
--- the drop depend on each other and are solved together (the game's separate intercept + aimDir
--- passes each estimate time from a different distance). Moving targets use the blended velocity, and
--- one in the air keeps falling under gravity. Falls back to the game's helpers if G cannot be read.
+-- Lead and drop come from the game's own Ballistics helpers, the same code the server replays:
+-- intercept finds where the target will be when the bullet gets there, aimDir aims at that point
+-- with the drop compensated. Only the velocity fed in is ours: a blend of the replicated and the
+-- measured velocity, with no vertical component for a target that is not actually airborne.
 local function solveDirection(origin, part, frac, ent, stats)
 	local v0 = (stats and type(stats.v0) == 'number' and stats.v0 > 1) and stats.v0 or FALLBACK_SPEED
 	local drag = (stats and type(stats.drag) == 'number') and stats.drag or 0
 	local point = pointOn(ent, part, frac)
-	local g = gravityConst()
-
-	if g and ballistics and ballistics.timeFor and ent.RootPart then
-		local velocity, airborne = motionOf(ent)
-		local accel = airborne and Vector3.new(0, -workspace.Gravity, 0) or Vector3.zero
-		local flight = 0
-		local predicted, raised = point, point
-		for _ = 1, 10 do
-			predicted = point + velocity * flight + accel * (0.5 * flight * flight)
-			if airborne then
-				-- A falling target lands; it does not keep falling through the ground.
-				local ray = workspace:Raycast(point, Vector3.new(0, -400, 0), shiftParams)
-				if ray and predicted.Y < ray.Position.Y + 1 then
-					predicted = Vector3.new(predicted.X, ray.Position.Y + 1, predicted.Z)
-				end
-			end
-			raised = predicted + Vector3.new(0, 0.5 * g * flight * flight, 0)
-			local distance = (raised - origin).Magnitude
-			local ok, time = pcall(ballistics.timeFor, v0, drag, distance)
-			if not (ok and type(time) == 'number') then time = distance / math.max(v0, 1) end
-			local settled = math.abs(time - flight) < 1e-4
-			flight = time
-			if settled then break end
-		end
-		local offset = raised - origin
-		if offset.Magnitude > 0.0001 then
-			return offset.Unit, predicted
-		end
-	end
 
 	if ballistics and ballistics.intercept then
-		local velocity = ent.RootPart and ent.RootPart.AssemblyLinearVelocity or Vector3.zero
+		local velocity = ent.RootPart and motionOf(ent) or Vector3.zero
 		local ok, lead = pcall(ballistics.intercept, origin, point, velocity, v0, drag)
 		if ok and typeof(lead) == 'Vector3' then point = lead end
 	end
@@ -1325,66 +1195,13 @@ local function aimSolve(camDir)
 	return dir
 end
 
--- ── Origin shift ────────────────────────────────────────────────────────────
---
--- The server re-simulates the shot from the origin and direction WeaponFire carries, then checks
--- the WeaponHit claim against that simulation. Origins are *assertions*, so moving one changes what
--- the replay starts from -- but a moved origin only lands if the client's own walk agrees with it.
---
--- Why the old version failed, from the decompile (WeaponClientService:1414-1540):
---
---   local v154, v155           -- v154 is the shot origin, fixed before any hook runs
---   local t_14 = { origin = v154, dir = v165, ... }   Fire:FireServer(t_14)   (:1417)
---   local t_15 = { origin = v154, dir = val_1, ... }  table.insert(t_5, t_15)  (:1526)
---                                                            ^ the claim source
---
--- stepSegment computes every point of the walk from t_15.origin (:1016,:1023), and that is what
--- produces WeaponHit. Rewriting only t_14 sent the server an origin the walk never used, the walk
--- still stopped at the same wall, and no claim went out: a shifted shot was a WeaponFire with no
--- matching WeaponHit.
---
--- What actually makes it land: redirect the walk's trajectory too. The walk is built after the
--- remote send but in the same frame, and both read Ballistics.position. base.lua's position hook
--- claims the first call made with the real origin and walks that call and the rest of the frame
--- from the shifted point -- the same point WeaponFire carries. So the claim is derived from the
--- shifted start and is consistent with what the server replays.
---
--- The one thing this cannot fix is the other side of the trade: a shifted origin contradicts your
--- replicated position, and the server may bound where a shot may start (unverified; see
--- RE/kobalt/ANTICHEAT.md §6.1 and tests/kobalt_hitclaim_probe.luau). Shift Distance is the knob.
---
--- There is still no Force Hit. A hand-built WeaponHit needs fly/hitPos/hitNormal that match the
--- server's replay; the walk's own claim already does, so overriding it only creates disagreement.
+-- ── Shot helpers ─────────────────────────────────────────────────────────────
 
 pcall(function()
 	net = require(game:GetService('ReplicatedStorage').RELOCATED_MODULES.Utilities.Net)
 end)
 
-local function flightTime(stats, distance)
-	local v0 = (stats and type(stats.v0) == 'number' and stats.v0 > 1) and stats.v0 or FALLBACK_SPEED
-	local drag = (stats and type(stats.drag) == 'number') and stats.drag or 0
-	if ballistics and ballistics.timeFor then
-		local ok, value = pcall(ballistics.timeFor, v0, drag, distance)
-		if ok and type(value) == 'number' then return value end
-	end
-	return distance / v0
-end
-
--- ── Origin scan ──────────────────────────────────────────────────────────────
--- Everything that decides whether a shot can reach its aim point from a given origin, and where
--- to move the claimed origin when it cannot.
-
--- Walks the shot the way both simulations do: Ballistics.position in short time slices from the
--- origin along the solved direction, each slice tested as a segment. A straight line from the
--- origin to the target ignores drop, so at range it calls an arc clear that clips a ledge.
-local ARC_SLICE = (ballistics and type(ballistics.MAX_SEG) == 'number' and ballistics.MAX_SEG > 0) and ballistics.MAX_SEG or 0.05
--- Slices are spread evenly over the whole flight rather than stepping a fixed 0.05 s and giving up
--- after N, so a long shot is judged end to end and a short one is not over-sampled. Bounded because
--- v0/drag come from the weapon stats table and this runs inside the FireServer hook.
-local ARC_MIN_STEPS, ARC_MAX_STEPS = 4, 20
-
--- The game despawns a bullet at maxT = min(timeFor(v0, drag, stats.range), 4) (fireOne:1535). A point
--- that takes longer than that to reach is out of range for the shot no matter what is in the way.
+-- The game despawns a bullet at maxT = min(timeFor(v0, drag, stats.range), 4) (fireOne:1535).
 local function maxFlight(stats, v0, drag)
 	local range = stats and type(stats.range) == 'number' and stats.range or nil
 	local limit = 3
@@ -1393,186 +1210,6 @@ local function maxFlight(stats, v0, drag)
 		if ok and type(value) == 'number' then limit = value end
 	end
 	return math.min(limit, 4)
-end
-
--- Walks the solved arc the way both simulations do. Returns nil when it reaches `distance` clear (or
--- cannot be evaluated), false when the flight is longer than the shot can last, and otherwise the
--- point where the arc is stopped.
-local function arcStop(origin, dir, stats, distance)
-	if not (ballistics and ballistics.position) then return nil end
-	local v0 = (stats and type(stats.v0) == 'number' and stats.v0 > 1) and stats.v0 or FALLBACK_SPEED
-	local drag = (stats and type(stats.drag) == 'number') and stats.drag or 0
-	local total = flightTime(stats, distance)
-	if type(total) ~= 'number' or total ~= total or total <= 0 then return nil end
-	if total > maxFlight(stats, v0, drag) + 1e-3 then return false end
-	local steps = math.clamp(math.ceil(total / ARC_SLICE), ARC_MIN_STEPS, ARC_MAX_STEPS)
-	local previous = origin
-	for step = 1, steps do
-		local ok, point = pcall(ballistics.position, origin, dir, v0, drag, total * step / steps)
-		if not (ok and typeof(point) == 'Vector3') then return nil end
-		local hit = segmentBlocker(previous, point)
-		if hit then return hit.Position end
-		previous = point
-	end
-	return nil
-end
-
--- Whether a shot leaving `origin` along its solved arc reaches the aim point unobstructed.
-local function pointReachable(origin, ent, part, frac, stats)
-	shiftParams.FilterDescendantsInstances = ignoreList(part)
-	local dir, lead = solveDirection(origin, part, frac, ent, stats)
-	if not dir then return false end
-	return arcStop(origin, dir, stats, (lead - origin).Magnitude) == nil
-end
-
--- Picks what to shoot at when the chosen point is behind cover. With Auto aim, first any other
--- zone that is already clear from the real origin (no shift needed), then the best zone that a
--- shifted origin can reach. Returns origin, part, frac, moved.
---
--- Cost matters here: this runs inside the FireServer hook, so every ray is delay on the shot. One
--- origin scan for the chosen zone is the common case and is tried first; the other zones are only
--- searched when that misses and only the two best are considered.
-local function resolveBlocked(origin, ent, part, frac, stats)
-	if pointReachable(origin, ent, part, frac, stats) then return origin, part, frac, nil end
-
-	-- Another zone of the same body with a clear line from the origin we are actually firing from.
-	-- This is the one part of the old origin search that could land, because it changes which part
-	-- the shot is aimed at rather than where the server is told the shot started.
-	local options = AimPart.Value == 'Auto' and zoneOptions(ent, stats) or {}
-	for _, option in ipairs(options) do
-		if (option.part ~= part or option.frac ~= frac)
-			and pointReachable(origin, ent, option.part, option.frac, stats) then
-			return origin, option.part, option.frac, nil
-		end
-	end
-	return nil
-end
-
--- Where to claim the shot started when it cannot leave from your muzzle. Starts just past the wall
--- the arc hits and steps toward the target, up to Shift Steps, and takes the first origin with a
--- clear line and arc: the closest one to you that the server's replay can carry to the target.
---
--- Two limits keep a through-wall shot as unremarkable as it can be. The origin never lands inside
--- the target's own body -- one touching a player is not a hidden wallbang, it reads as a teleport --
--- and it never goes further out than the weapon's own range.
-local SHIFT_HYSTERESIS = 1.5
-
--- Clear gap kept past the target: half its real body depth (trueSize, so an expanded hitbox does not
--- count) plus a margin, and never less than 5 studs.
-local function bodyGap(ent, part)
-	local half = trueSize(ent, part) * 0.5
-	return math.max(half.X, half.Z) + SHIFT_HYSTERESIS
-end
-
--- Live state for the shift bar. cells[i] is the verdict on candidate i ('ok', 'blocked', 'inside');
--- found is the 1-based candidate that landed (0 = none) and past is how far beyond the wall it sits.
-local shiftPreview = {
-	at = 0,
-	steps = 4,
-	found = 0,
-	tested = 0,
-	blocked = false,
-	reason = nil,
-	cells = {},
-	past = 0
-}
-
--- Why the last search gave up, for the status line. 'ok' and 'clear' need no note.
-local SHIFT_REASON = {
-	range = 'NO LINE  out of range',
-	noRoom = 'NO LINE  no room past wall',
-	blocked = 'NO LINE  no clear origin'
-}
--- Closest an origin may sit to the wall face, so it is out of the wall rather than inside it.
-local SHIFT_EDGE = 0.75
-
-local insideParams = OverlapParams.new()
-insideParams.FilterType = Enum.RaycastFilterType.Exclude
-local terrain = workspace.Terrain
-
--- Whether a point is inside solid terrain. Terrain is not a part, so the part overlap query cannot see
--- it; read the voxel the point sits in instead. Water and air are open.
-local function insideTerrain(point)
-	local ok, solid = pcall(function()
-		local cell = terrain:WorldToCell(point)
-		local min = terrain:CellCenterToWorld(cell.X, cell.Y, cell.Z) - Vector3.new(2, 2, 2)
-		local materials, occupancy = terrain:ReadVoxels(Region3.new(min, min + Vector3.new(4, 4, 4)), 4)
-		local material = materials[1][1][1]
-		return occupancy[1][1][1] > 0.5 and material ~= Enum.Material.Air and material ~= Enum.Material.Water
-	end)
-	return ok and solid == true
-end
-
--- Whether a point is buried in something solid: map parts or terrain. A candidate inside a wall passes
--- every ray test (a ray that starts inside a part never hits it) yet is a nonsense place to claim a
--- shot started. Glass and anything the game's passThrough lets a bullet through do not count.
-local function insideSolid(point, ignore)
-	insideParams.FilterDescendantsInstances = ignore
-	local store = shared.__kobaltPassThrough
-	local pass = store and store.original
-	for _, hit in workspace:GetPartBoundsInRadius(point, 0.6, insideParams) do
-		if hit ~= terrain and hit.CanCollide and not collectionService:HasTag(hit, 'Glass') then
-			local ok, passes = true, false
-			if pass then ok, passes = pcall(pass, hit) end
-			if not (ok and passes) then return true end
-		end
-	end
-	return insideTerrain(point)
-end
-
--- Marches along the line to the target from just outside the wall face, one stud at a time, up to
--- Shift Distance past the wall. Samples inside geometry (parts or terrain) or without a line to the
--- target are skipped for free; each open sample with a line gets the full arc test, up to Shift Steps
--- of them, and the first that passes is taken, so the claimed origin is the nearest honest one. Works
--- through any number of walls and over terrain, because it looks for open space rather than assuming
--- the first point past the wall is it.
--- Returns candidate, its 1-based index, how many arcs were judged, a reason, the per-candidate
--- verdicts and how far past the wall it landed. nil when nothing blocks the arc or nothing works.
---
--- Cost: one arc walk for the wall, at most 48 cheap samples and Shift Steps arc walks. This runs inside
--- the FireServer hook, so it stays bounded by the settings.
-local SHIFT_SAMPLE = 1
-local SHIFT_MAX_SAMPLES = 48
-
-local function shiftOrigin(origin, part, frac, target, ent, stats)
-	local reach = ShiftDistance.Value
-	if reach <= 0 then return nil, nil, 0, 'off' end
-	local tests = ignoreList(part)
-	shiftParams.FilterDescendantsInstances = tests
-	local dir, lead = solveDirection(origin, part, frac, ent, stats)
-	if not dir then return nil, nil, 0, 'off' end
-	local wall = arcStop(origin, dir, stats, (lead - origin).Magnitude)
-	if wall == false then return nil, nil, 0, 'range' end
-	if typeof(wall) ~= 'Vector3' then return nil, nil, 0, 'clear' end
-	local line = target - origin
-	local length = line.Magnitude
-	if length < 1 then return nil, nil, 0, 'off' end
-	local unit = line / length
-	local gap = math.max(bodyGap(ent, part), 5)
-	local wallDist = math.max((wall - origin):Dot(unit), 0)
-	local first = wallDist + SHIFT_EDGE
-	local last = math.min(length - gap, wallDist + reach)
-	if length - gap <= first then return nil, nil, 0, 'noRoom' end
-	local budget = math.max(ShiftSteps.Value, 1)
-	local cells = {}
-	local buried = 0
-	local dist = first
-	for _ = 1, SHIFT_MAX_SAMPLES do
-		if dist > last + 1e-3 or #cells >= budget then break end
-		local candidate = origin + unit * dist
-		if insideSolid(candidate, tests) then
-			buried += 1
-		elseif segmentClear(candidate, target, tests) then
-			if pointReachable(candidate, ent, part, frac, stats) then
-				cells[#cells + 1] = 'ok'
-				return candidate, #cells, #cells, 'ok', cells, dist - wallDist
-			end
-			cells[#cells + 1] = 'blocked'
-		end
-		dist += SHIFT_SAMPLE
-	end
-	if #cells == 0 then cells[1] = buried > 0 and 'inside' or 'blocked' end
-	return nil, nil, #cells, 'blocked', cells
 end
 
 local function installWeaponHooks()
@@ -1709,68 +1346,10 @@ local function installWeaponHooks()
 			end
 		end
 		local target = shot.point
-		local moved
 
-		-- A blocked shot first tries the free fix: another zone of the same body with a clear line
-		-- from where you actually stand. That costs the server's observation nothing.
-		if Wallbang.Enabled and typeof(target) == 'Vector3' and shot.part.Parent then
-			local _, part, frac = resolveBlocked(origin, shot.entity, shot.part, shot.frac, shot.stats)
-			if part and part.Parent and (part ~= shot.part or frac ~= shot.frac) then
-				shot.part, shot.frac = part, frac
-				-- Re-solve from the same origin so lead and drop still land on the new zone.
-				local dir, point = solveDirection(origin, shot.part, shot.frac, shot.entity, shot.stats)
-				payload.dir = dir or (pointOn(shot.entity, shot.part, shot.frac) - origin).Unit
-				target = point or target
-				shot.point = target
-			end
-		end
-
-		-- Still blocked: claim it started somewhere the arc is clear, and have the walk agree.
-		--
-		-- The origin goes out in WeaponFire and, through base.lua's position hook, into the walk
-		-- fireOne builds a few lines later in this same frame -- that walk derives the WeaponHit
-		-- claim from the shifted point, which is the half the old origin shift was missing. The
-		-- direction is re-solved from the shifted origin so lead and drop still land on the target.
-		if not moved and OriginShift.Enabled and typeof(target) == 'Vector3' and shot.part.Parent
-			and not pointReachable(origin, shot.entity, shot.part, shot.frac, shot.stats) then
-			local candidate, index, _, _, cells, past = shiftOrigin(origin, shot.part, shot.frac, target, shot.entity, shot.stats)
-			if candidate then
-				local dir, point = solveDirection(candidate, shot.part, shot.frac, shot.entity, shot.stats)
-				if dir then
-					payload.origin, payload.dir = candidate, dir
-					origin, target = candidate, point or target
-					shot.point = target
-					-- from must be the real muzzle (v154), not the shifted origin — see base position hook.
-					moved = {from = claimed, to = candidate}
-					shiftAt = os.clock()
-					shiftPreview.found, shiftPreview.tested, shiftPreview.steps = index, index, ShiftSteps.Value
-					shiftPreview.reason, shiftPreview.cells, shiftPreview.past = 'ok', cells, past
-				end
-			end
-		end
-
-		-- No zone and no clear origin reaches: arm the client's pass-through for this shot only.
-		if not moved and Wallbang.Enabled and typeof(target) == 'Vector3'
-			and not pointReachable(origin, shot.entity, shot.part, shot.frac, shot.stats) then
-			wallbangUntil = os.clock() + math.min(flightTime(shot.stats, (target - origin).Magnitude) + 0.4, 4.5)
-		end
-
-		-- Handed to base.lua's position hook, which the walk hits on the next lines of fireOne.
-		if moved and shared.__kobaltShot then
-			shared.__kobaltShot.pendingOrigin = moved
-		end
-
-		-- The client draws its tracer from the muzzle along the path the game built, so a Wallbang
-		-- shot would look like a miss. BulletTracers reads this at the tracer call that follows this
-		-- send in fireOne and pierces cover only when Wallbang was armed for this shot.
+		-- BulletTracers draws from the origin and direction actually sent.
 		if typeof(payload.dir) == 'Vector3' then
-			kobalt.tracerHint = {
-				origin = origin,
-				dir = payload.dir,
-				wallbang = Wallbang.Enabled and not moved and os.clock() < wallbangUntil,
-				orange = moved ~= nil,
-				at = os.clock()
-			}
+			kobalt.tracerHint = {origin = origin, dir = payload.dir, at = os.clock()}
 		end
 		-- For hit effects, when the tracer's own endpoint is not the target (blocked, pierced).
 		kobalt.lastShotTarget = {entity = shot.entity, point = target, at = os.clock()}
@@ -1782,47 +1361,6 @@ local function installWeaponHooks()
 	end
 end
 
--- ── Wallbang ─────────────────────────────────────────────────────────────────
--- The client walks its own bullet and stops at the first part Hitbox.passThrough rejects. Letting
--- everything except enemy bodies and vehicles through means the walk reaches the target and the
--- WeaponHit claim is sent. The server still arbitrates; this only removes the client's own veto.
-
-local realPassThrough
-local wallbangActive = false
-
-local function belongsToEntity(part)
-	local model = part:FindFirstAncestorOfClass('Model')
-	while model do
-		if entitylib.getEntity(model) then return true end
-		model = model:FindFirstAncestorOfClass('Model')
-	end
-	return false
-end
-
-if hitbox then
-	local store = shared.__kobaltPassThrough
-	if not store then
-		store = {original = hitbox.passThrough}
-		shared.__kobaltPassThrough = store
-	end
-	realPassThrough = store.original
-	hitbox.passThrough = function(part)
-		if not (wallbangActive and alive() and os.clock() < wallbangUntil) then return realPassThrough(part) end
-		if realPassThrough(part) then return true end
-		if typeof(part) ~= 'Instance' or not part:IsA('BasePart') then return false end
-		local vehicles = workspace:FindFirstChild('Vehicles')
-		if vehicles and part:IsDescendantOf(vehicles) then return false end
-		return not belongsToEntity(part)
-	end
-end
-
-local function setWallbang(on)
-	if on and not realPassThrough then
-		vape:CreateNotification('Wallbang', 'Hitbox unavailable, wallbang inactive', 8, 'alert')
-	end
-	wallbangActive = on and realPassThrough ~= nil
-end
-
 -- ── Drawings ─────────────────────────────────────────────────────────────────
 --
 -- The indicator tracks the locked target every frame rather than only redrawing on a shot, so it
@@ -1832,8 +1370,6 @@ end
 local drawConn, fovCircle
 local marker = {}
 status = {}
-local shiftBar = {}
-local SHIFT_BAR_CELLS = 8
 
 local CLEAR_COLOUR = Color3.fromRGB(120, 230, 140)
 local WARN_COLOUR = Color3.fromRGB(240, 190, 90)
@@ -1841,7 +1377,6 @@ local BLOCKED_COLOUR = Color3.fromRGB(235, 110, 110)
 local IDLE_COLOUR = Color3.fromRGB(150, 160, 175)
 
 -- Whether the locked target can actually be shot from where the bullet will leave. Worth saying
--- out loud: with Wallbang on, "no line" is not a miss, which is why the two read differently.
 local function visibilityState()
 	local ent = lockedTarget
 	if not (SilentAim.Enabled and ent) then return nil end
@@ -1857,108 +1392,6 @@ local function visibilityState()
 	if canSee(origin, part, pointOn(ent, part, frac)) then
 		return 'VISIBLE', CLEAR_COLOUR
 	end
-	if wallbangActive then return 'THROUGH WALL', WARN_COLOUR end
-	return 'NO LINE', BLOCKED_COLOUR
-end
-
--- Whether the locked target can be hit at all, for the status line. There is no origin search to
--- report any more: the shot leaves from your real muzzle, so the only question is whether a zone
--- with a clear line exists from there. pointReachable is one arc walk, cheap enough per frame.
-local aimStatus = {at = 0, clear = false, zone = nil, target = nil}
-local AIM_STATUS_INTERVAL = 0.12
-local SHIFT_PREVIEW_INTERVAL = 0.14
-
-local function updateAimStatus()
-	if not SilentAim.Enabled then
-		aimStatus.target = nil
-		return
-	end
-	local pick = livePick
-	if not (pick and pick.part and pick.part.Parent and not pick.stickyOnly) then
-		if lockedTarget and os.clock() < lockedUntil then
-			aimStatus.target = lockedTarget
-		else
-			aimStatus.target = nil
-		end
-		return
-	end
-	local now = os.clock()
-	if aimStatus.target == pick.entity and now - aimStatus.at < AIM_STATUS_INTERVAL then return end
-	aimStatus.at, aimStatus.target = now, pick.entity
-
-	local camera = workspace.CurrentCamera
-	if not camera then return end
-	local camPos, camDir = aimRay()
-	if not camPos then return end
-	local origin = shotOrigin(camPos, camDir)
-	local stats = weaponStats()
-	if pointReachable(origin, pick.entity, pick.part, pick.frac, stats) then
-		aimStatus.clear, aimStatus.zone = true, nil
-		return
-	end
-	-- Not clear where it is aimed: name the zone that would be, if one is.
-	local options = AimPart.Value == 'Auto' and zoneOptions(pick.entity, stats) or {}
-	if type(options) ~= 'table' then options = {} end
-	for _, option in ipairs(options) do
-		if (option.part ~= pick.part or option.frac ~= pick.frac)
-			and pointReachable(origin, pick.entity, option.part, option.frac, stats) then
-			aimStatus.clear, aimStatus.zone = true, option.part.Name
-			return
-		end
-	end
-	aimStatus.clear = false
-end
-
-local function updateShiftBarPreview()
-	shiftPreview.blocked = false
-	if not (optionsReady and SilentAim.Enabled and OriginShift.Enabled and ShiftBar.Enabled) then
-		return
-	end
-	local pick = livePick
-	if not (pick and pick.part and pick.part.Parent and not pick.stickyOnly) then return end
-	if aimStatus.clear then return end
-
-	-- The bar holds the shot that just fired for a moment, so it shows what happened, not a new search.
-	local now = os.clock()
-	if now - shiftAt < 0.65 then
-		shiftPreview.blocked = true
-		return
-	end
-	if now - shiftPreview.at < SHIFT_PREVIEW_INTERVAL then
-		shiftPreview.blocked = true
-		return
-	end
-	shiftPreview.at = now
-	shiftPreview.blocked = true
-
-	local camPos, camDir = aimRay()
-	if not camPos then return end
-	local origin = shotOrigin(camPos, camDir)
-	local target = currentPoint or pointOn(pick.entity, pick.part, pick.frac)
-	local _, index, tested, reason, cells, past = shiftOrigin(origin, pick.part, pick.frac, target, pick.entity, weaponStats())
-	shiftPreview.steps = ShiftSteps.Value
-	shiftPreview.found = index or 0
-	shiftPreview.tested = tested or 0
-	shiftPreview.reason = reason
-	shiftPreview.cells = cells or {}
-	shiftPreview.past = past or 0
-end
-
--- Text and colour for the status line. nil hides it.
-local function aimState()
-	if not SilentAim.Enabled then return nil end
-	if not aimStatus.target then return 'LOCK  no target', IDLE_COLOUR end
-	if aimStatus.clear and not aimStatus.zone then return 'LINE  clear', CLEAR_COLOUR end
-	if aimStatus.clear then return ('LINE  clear on %s'):format(aimStatus.zone), CLEAR_COLOUR end
-	if OriginShift.Enabled then
-		-- Says whether the last blocked shot actually moved, not just that the option is on.
-		if os.clock() - shiftAt < 0.6 then return 'NO LINE  shifted', WARN_COLOUR end
-		if shiftPreview.blocked and SHIFT_REASON[shiftPreview.reason] then
-			return SHIFT_REASON[shiftPreview.reason], BLOCKED_COLOUR
-		end
-		return 'NO LINE  shift armed', WARN_COLOUR
-	end
-	if wallbangActive then return 'NO LINE  wallbang', WARN_COLOUR end
 	return 'NO LINE', BLOCKED_COLOUR
 end
 
@@ -1979,10 +1412,6 @@ local function removeDrawings()
 		pcall(function() obj:Remove() end)
 	end
 	table.clear(status)
-	for _, obj in shiftBar do
-		pcall(function() obj:Remove() end)
-	end
-	table.clear(shiftBar)
 end
 
 local function hideMarker()
@@ -2046,97 +1475,6 @@ local function drawBrackets(box, colour)
 		a.From, a.To, a.Color, a.Visible = origin, origin + across, colour, true
 		b.From, b.To, b.Color, b.Visible = origin, origin + down, colour, true
 	end
-end
-
-local function hideShiftBar()
-	for _, obj in shiftBar do
-		obj.Visible = false
-	end
-end
-
--- Fixed palette: dark glass track, one cell per tested origin.
-local BAR_WIDTH, BAR_HEIGHT, BAR_PAD, BAR_GAP = 156, 8, 3, 3
-local BAR_TRACK = Color3.fromRGB(12, 14, 20)
-local BAR_IDLE = Color3.fromRGB(44, 50, 64)
-local BAR_LANDED = Color3.fromRGB(72, 224, 168)
-local BAR_BLOCKED = Color3.fromRGB(232, 92, 104)
-local BAR_BURIED = Color3.fromRGB(244, 176, 66)
-
-local function drawShiftBar(aim, y, radius)
-	if not shiftBar.track then return y end
-	if not (SilentAim.Enabled and OriginShift.Enabled and ShiftBar.Enabled) then
-		hideShiftBar()
-		return y
-	end
-
-	pcall(updateShiftBarPreview)
-	local now = os.clock()
-	local fired = now - shiftAt < 0.65
-	if not (fired or shiftPreview.blocked) then
-		hideShiftBar()
-		return y
-	end
-
-	local count = math.clamp(shiftPreview.steps, 1, SHIFT_BAR_CELLS)
-	local cells = shiftPreview.cells
-	local found = shiftPreview.found
-	local flash = fired and math.clamp(1 - (now - shiftAt) / 0.65, 0, 1) or 0
-
-	local text, textColour
-	if found > 0 then
-		text, textColour = ('SHIFT  +%.1f studs'):format(shiftPreview.past), BAR_LANDED:Lerp(Color3.new(1, 1, 1), flash * 0.5)
-	elseif SHIFT_REASON[shiftPreview.reason] then
-		text, textColour = SHIFT_REASON[shiftPreview.reason]:gsub('NO LINE  ', 'NO ORIGIN  '), BAR_BLOCKED
-	else
-		text, textColour = 'SHIFT  scanning', Color3.fromRGB(170, 180, 198)
-	end
-	local label = shiftBar.label
-	label.Text = text
-	label.Color = textColour
-	label.Position = Vector2.new(aim.X - label.TextBounds.X / 2, y + 4)
-	label.Visible = true
-
-	local top = y + 4 + 16
-	local totalH = BAR_HEIGHT + BAR_PAD * 2
-	local x = aim.X - BAR_WIDTH / 2
-	local halo = found > 0 and BAR_LANDED or (cells[1] == 'inside' and BAR_BURIED or (shiftPreview.tested > 0 and BAR_BLOCKED or BAR_IDLE))
-
-	shiftBar.glow.Size = Vector2.new(BAR_WIDTH + 4, totalH + 4)
-	shiftBar.glow.Position = Vector2.new(x - 2, top - 2)
-	shiftBar.glow.Color = halo
-	shiftBar.glow.Transparency = 0.3 + 0.45 * flash
-	shiftBar.glow.Visible = true
-
-	shiftBar.track.Size = Vector2.new(BAR_WIDTH, totalH)
-	shiftBar.track.Position = Vector2.new(x, top)
-	shiftBar.track.Color = BAR_TRACK
-	shiftBar.track.Transparency = 0.94
-	shiftBar.track.Visible = true
-
-	local cellW = (BAR_WIDTH - BAR_PAD * 2 - BAR_GAP * (count - 1)) / count
-	for index = 1, SHIFT_BAR_CELLS do
-		local cell = shiftBar['cell' .. index]
-		if cell then
-			cell.Visible = index <= count
-			if index <= count then
-				local verdict = cells[index]
-				local colour = BAR_IDLE
-				if verdict == 'ok' then
-					colour = BAR_LANDED:Lerp(Color3.new(1, 1, 1), flash * 0.4)
-				elseif verdict == 'blocked' then
-					colour = BAR_BLOCKED
-				elseif verdict == 'inside' then
-					colour = BAR_BURIED
-				end
-				cell.Size = Vector2.new(math.max(cellW, 2), BAR_HEIGHT)
-				cell.Position = Vector2.new(x + BAR_PAD + (index - 1) * (cellW + BAR_GAP), top + BAR_PAD)
-				cell.Color = colour
-				cell.Transparency = verdict and 1 or 0.5
-			end
-		end
-	end
-
-	return top + totalH + 6
 end
 
 -- The same pick a shot would make right now, solved the same way, so the marker, snapline and
@@ -2204,9 +1542,6 @@ local function drawFrame()
 	-- Stacked under the circle, so both lines sit with the cone they describe rather than in a
 	-- corner you have to look away to read.
 	local stackY = aim.Y + math.max(radius, 14) + 6
-	if status.vis or shiftBar.track then
-		pcall(updateAimStatus)
-	end
 	if status.vis then
 		local y = stackY
 		local visText, visColour = visibilityState()
@@ -2217,19 +1552,7 @@ local function drawFrame()
 			status.vis.Position = Vector2.new(aim.X - status.vis.TextBounds.X / 2, y)
 			y += 15
 		end
-		local aimText, aimColour = aimState()
-		status.shift.Visible = aimText ~= nil
-		if aimText then
-			status.shift.Text = aimText
-			status.shift.Color = aimColour
-			status.shift.Position = Vector2.new(aim.X - status.shift.TextBounds.X / 2, y)
-			y += 15
-		end
 		stackY = y
-	end
-
-	if shiftBar.track then
-		drawShiftBar(aim, stackY, radius)
 	end
 
 	if not marker.label then return end
@@ -2292,7 +1615,6 @@ local function hideAll()
 	if fovCircle then fovCircle.Visible = false end
 	for _, obj in marker do obj.Visible = false end
 	for _, obj in status do obj.Visible = false end
-	hideShiftBar()
 end
 
 local warnedAt = 0
@@ -2309,8 +1631,7 @@ end
 
 local function syncDrawings()
 	if not optionsReady then return end
-	local barOn = optionsReady and ShiftBar and ShiftBar.Enabled and OriginShift and OriginShift.Enabled
-	local want = alive() and (FovCircle.Enabled or Marker.Enabled or StatusText.Enabled or barOn)
+	local want = alive() and (FovCircle.Enabled or Marker.Enabled or StatusText.Enabled)
 	if not want then return removeDrawings() end
 
 	if FovCircle.Enabled and not fovCircle then
@@ -2325,7 +1646,7 @@ local function syncDrawings()
 	end
 
 	if StatusText.Enabled and not status.vis then
-		for _, key in {'vis', 'shift'} do
+		for _, key in {'vis'} do
 			local text = Drawing.new('Text')
 			text.Size = 13
 			text.Center = false
@@ -2374,33 +1695,6 @@ local function syncDrawings()
 		table.clear(marker)
 	end
 
-	if ShiftBar and ShiftBar.Enabled and OriginShift and OriginShift.Enabled and not shiftBar.track then
-		for _, key in {'glow', 'track'} do
-			local sq = Drawing.new('Square')
-			sq.Filled = true
-			sq.Visible = false
-			shiftBar[key] = sq
-		end
-		for index = 1, SHIFT_BAR_CELLS do
-			local sq = Drawing.new('Square')
-			sq.Filled = true
-			sq.Visible = false
-			shiftBar['cell' .. index] = sq
-		end
-		local text = Drawing.new('Text')
-		text.Size = 12
-		text.Center = false
-		text.Outline = true
-		text.Transparency = 1
-		text.Visible = false
-		shiftBar.label = text
-	elseif not (ShiftBar and ShiftBar.Enabled) and shiftBar.track then
-		for _, obj in shiftBar do
-			pcall(function() obj:Remove() end)
-		end
-		table.clear(shiftBar)
-	end
-
 	if not drawConn then
 		drawConn = runService.RenderStepped:Connect(redraw)
 	end
@@ -2412,7 +1706,6 @@ SilentAim = vape.Categories.Combat:CreateModule({
 	Name = 'SilentAim',
 	Function = function(callback)
 		kobalt.aimActive = callback and true or false
-		setWallbang(callback and Wallbang and Wallbang.Enabled)
 		if not callback then
 			currentTarget, currentPoint = nil, nil
 		end
@@ -2448,19 +1741,11 @@ HitChance = SilentAim:CreateSlider({
 AimPart = SilentAim:CreateDropdown({
 	Name = 'Aim Part',
 	List = {'Auto', 'Head', 'Torso', 'Root'},
-	Tooltip = 'Auto picks the highest-damage zone for your weapon class that has a clear line, and falls back to other zones when cover or Origin Shift allow one. Works against expanded hitboxes: points are kept inside the real part'
-})
-Wallbang = SilentAim:CreateToggle({
-	Name = 'Wallbang',
-	Default = true,
-	Function = function(callback)
-		setWallbang(SilentAim.Enabled and callback)
-	end,
-	Tooltip = 'Last resort, after Origin Shift: when no zone and no clear origin reaches, that one shot ignores walls on the client. The server replays the shot itself and may still reject a through-wall hit'
+	Tooltip = 'Auto picks the highest-damage zone for your weapon class that has a clear line. Works against expanded hitboxes: points are kept inside the real part'
 })
 VisibleOnly = SilentAim:CreateToggle({
 	Name = 'Visible Only',
-	Tooltip = 'Skip targets behind cover. Ignored while Wallbang is on'
+	Tooltip = 'Skip targets behind cover'
 })
 Priority = SilentAim:CreateDropdown({
 	Name = 'Priority',
@@ -2475,38 +1760,6 @@ Sticky = SilentAim:CreateSlider({
 	Decimal = 10,
 	Suffix = 's',
 	Tooltip = 'Holds the current target this long after someone else becomes the better pick'
-})
--- Origin Shift moves a blocked shot's claimed origin to the nearest point along the firing line
--- whose arc is clear, and redirects the client's own bullet walk to start there -- see the section
--- header above. Off by default: an origin far from your replicated position is the one claim the
--- server can contradict, and how far it tolerates that is unverified.
-OriginShift = SilentAim:CreateToggle({
-	Name = 'Origin Shift',
-	Default = false,
-	Function = syncDrawings,
-	Tooltip = 'Blocked shot: claim it started just past the cover, and start the bullet walk there too so the hit claim agrees. The server may reject an origin far from where it sees you'
-})
-ShiftDistance = SilentAim:CreateSlider({
-	Name = 'Shift Distance',
-	Min = 1,
-	Max = 40,
-	Default = 6,
-	Decimal = 10,
-	Suffix = ' studs',
-	Tooltip = 'How far past the wall the origin may go. Thicker walls need more'
-})
-ShiftSteps = SilentAim:CreateSlider({
-	Name = 'Shift Steps',
-	Min = 1,
-	Max = 8,
-	Default = 4,
-	Tooltip = 'How many origins to test between the wall face and Shift Distance past it'
-})
-ShiftBar = SilentAim:CreateToggle({
-	Name = 'Shift Bar',
-	Default = true,
-	Function = syncDrawings,
-	Tooltip = 'One cell per tested origin: red blocked, amber inside cover, green where it landed'
 })
 FovCircle = SilentAim:CreateToggle({
 	Name = 'FOV Circle',
@@ -2565,7 +1818,6 @@ end
 vape:Clean(function()
 	kobalt.aimSolve = nil
 	kobalt.aimActive = false
-	wallbangActive = false
 	pendingShot = nil
 	removeDrawings()
 end)
@@ -2573,7 +1825,6 @@ end)
 installWeaponHooks()
 
 optionsReady = true
-setWallbang(SilentAim.Enabled and Wallbang.Enabled)
 syncDrawings()
 return relocated, SilentAim, status, ballistics, net
 end)()
@@ -3075,19 +2326,17 @@ local function fly(origin, dir, v0, drag, hint)
 
 	-- A tracer must always appear. A walk that errors falls back to a plain flight to the weapon's
 	-- range, and a shot that hits nothing is still drawn (faintly) rather than skipped.
-	local okWalk, endT, endPos, hitPart = pcall(walkArc, origin, dir, v0, drag, hint and hint.wallbang)
+	local okWalk, endT, endPos, hitPart = pcall(walkArc, origin, dir, v0, drag, false)
 	if not okWalk then
 		endT, endPos, hitPart = 0.6, nil, nil
 		endPos = ballistics.position(origin, dir, v0, drag, endT)
 	end
 
-	local orange = hint and hint.orange
-	local color = orange and Color3.fromRGB(255, 150, 40) or tracerColour(hitPart and 1 or (MissTracers.Enabled and 1 or 0.4))
+	local color = tracerColour(hitPart and 1 or (MissTracers.Enabled and 1 or 0.4))
 	local faint = (hitPart or MissTracers.Enabled) and 1 or 0.5
 	local core = (CoreWidth.Value or 3) / 100 * faint
 	local glow = (GlowWidth.Value or 8) / 100 * faint
 	local life = (FadeTime.Value or 4) / 10 * (hitPart and 1 or (MissTracers.Enabled and 1 or 0.6))
-	if orange then core, glow, life = 0.06, 0.18, 0.8 end
 
 	local function pointAt(t)
 		if t >= endT then return endPos end
