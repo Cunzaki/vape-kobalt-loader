@@ -663,7 +663,7 @@ ballistics = kobalt.ballistics
 local FALLBACK_SPEED = 2222
 local SilentAim, Target, Range, MaxAngle, HitChance, Wallbang, AimPart, VisibleOnly
 local OriginShift, ShiftDistance, ShiftSteps
-local ShiftBar, ShiftBarWidth, ShiftBarHeight, ShiftTrackColor, ShiftFillColor, ShiftAccentColor, ShiftGlowColor
+local ShiftBar
 local Priority, Sticky
 local FovCircle, FovColor, FollowMouse, StatusText, Marker, MarkerColor, Snapline, Debug
 
@@ -958,6 +958,64 @@ local function eligible(ent)
 	return isEnemy(ent)
 end
 
+-- ── Target motion ────────────────────────────────────────────────────────────
+-- The replicated AssemblyLinearVelocity of another player lags and steps, so the last third of a
+-- second of the root's position is kept and blended in. A target that is airborne also keeps falling
+-- under workspace gravity while the bullet is in flight, which a constant-velocity lead misses.
+local motion = setmetatable({}, {__mode = 'k'})
+
+local function trackMotion(ent)
+	local root = ent.RootPart
+	if not (root and root.Parent) then return end
+	local now = os.clock()
+	local samples = motion[ent]
+	if not samples then
+		samples = {}
+		motion[ent] = samples
+	end
+	local last = samples[#samples]
+	if last and now - last.t < 0.015 then return end
+	samples[#samples + 1] = {t = now, p = root.Position}
+	while #samples > 1 and now - samples[1].t > 0.35 do
+		table.remove(samples, 1)
+	end
+end
+
+-- Returns velocity and whether the target is in the air.
+local function motionOf(ent)
+	local root = ent.RootPart
+	local velocity = root.AssemblyLinearVelocity
+	local samples = motion[ent]
+	if samples and #samples >= 3 then
+		local first, last = samples[1], samples[#samples]
+		local span = last.t - first.t
+		if span > 0.08 and os.clock() - last.t < 0.2 then
+			velocity = (velocity + (last.p - first.p) / span) * 0.5
+		end
+	end
+	local airborne = false
+	local humanoid = ent.Humanoid
+	if humanoid then
+		local ok, floor = pcall(function() return humanoid.FloorMaterial end)
+		airborne = ok and floor == Enum.Material.Air
+	end
+	return velocity, airborne
+end
+
+-- The game's gravity constant, read back from its own Ballistics: position at t = 1 with no speed.
+local gravityCache
+local function gravityConst()
+	if gravityCache then return gravityCache end
+	local source = kobalt.ballisticsOriginal and kobalt.ballisticsOriginal.position
+	if source then
+		local ok, point = pcall(source, Vector3.zero, Vector3.new(0, 0, 1), 0, 0, 1)
+		if ok and typeof(point) == 'Vector3' and point.Y < 0 then
+			gravityCache = -2 * point.Y
+		end
+	end
+	return gravityCache
+end
+
 -- Collects every eligible enemy with the numbers each priority mode needs, so the scan walks the
 -- entity list once no matter which mode is selected and the vision ray is only paid for when
 -- something actually depends on it.
@@ -973,6 +1031,7 @@ local function candidates(origin, aimDir)
 		if not eligible(ent) then continue end
 		local part, frac, clear = aimPart(ent, origin, stats)
 		if not part then continue end
+		trackMotion(ent)
 
 		local point = pointOn(ent, part, frac)
 		local offset = point - origin
@@ -1144,28 +1203,51 @@ end
 
 -- ── Solver ───────────────────────────────────────────────────────────────────
 
--- Uses the game's own intercept/aimDir so the solution matches the simulation the server runs on
--- the other side. intercept walks the target's velocity forward to the impact time; aimDir raises
--- the barrel by however much the round drops over that flight.
+-- Solves the shot the way the game's own arc is built. Ballistics.position puts the bullet at
+--   origin + dir * dist(v0, drag, t) - (0, G t^2 / 2, 0)
+-- so a bullet reaches a point P at time t exactly when dir points at P raised by G t^2 / 2 and t is the
+-- time to cover that raised distance. The target is where it will be at that same t, so the lead and
+-- the drop depend on each other and are solved together (the game's separate intercept + aimDir
+-- passes each estimate time from a different distance). Moving targets use the blended velocity, and
+-- one in the air keeps falling under gravity. Falls back to the game's helpers if G cannot be read.
 local function solveDirection(origin, part, frac, ent, stats)
 	local v0 = (stats and type(stats.v0) == 'number' and stats.v0 > 1) and stats.v0 or FALLBACK_SPEED
 	local drag = (stats and type(stats.drag) == 'number') and stats.drag or 0
 	local point = pointOn(ent, part, frac)
+	local g = gravityConst()
+
+	if g and ballistics and ballistics.timeFor and ent.RootPart then
+		local velocity, airborne = motionOf(ent)
+		local accel = airborne and Vector3.new(0, -workspace.Gravity, 0) or Vector3.zero
+		local flight = 0
+		local predicted, raised = point, point
+		for _ = 1, 10 do
+			predicted = point + velocity * flight + accel * (0.5 * flight * flight)
+			raised = predicted + Vector3.new(0, 0.5 * g * flight * flight, 0)
+			local distance = (raised - origin).Magnitude
+			local ok, time = pcall(ballistics.timeFor, v0, drag, distance)
+			if not (ok and type(time) == 'number') then time = distance / math.max(v0, 1) end
+			local settled = math.abs(time - flight) < 1e-4
+			flight = time
+			if settled then break end
+		end
+		local offset = raised - origin
+		if offset.Magnitude > 0.0001 then
+			return offset.Unit, predicted
+		end
+	end
 
 	if ballistics and ballistics.intercept then
 		local velocity = ent.RootPart and ent.RootPart.AssemblyLinearVelocity or Vector3.zero
 		local ok, lead = pcall(ballistics.intercept, origin, point, velocity, v0, drag)
 		if ok and typeof(lead) == 'Vector3' then point = lead end
 	end
-
-	-- No Drop zeroes gravity in the simulation, so compensating for it would miss high.
 	if ballistics and ballistics.aimDir then
 		local ok, dir = pcall(ballistics.aimDir, origin, point, v0, drag)
 		if ok and typeof(dir) == 'Vector3' and dir.Magnitude > 0.0001 then
 			return dir.Unit, point
 		end
 	end
-
 	local offset = point - origin
 	if offset.Magnitude < 0.0001 then return nil end
 	return offset.Unit, point
@@ -1395,31 +1477,52 @@ local SHIFT_EDGE = 0.75
 
 local insideParams = OverlapParams.new()
 insideParams.FilterType = Enum.RaycastFilterType.Exclude
+local terrain = workspace.Terrain
 
--- Whether a point is buried in something solid. A candidate inside a wall passes every ray test (a ray
--- that starts inside a part never hits it) yet is a nonsense place to claim a shot started.
+-- Whether a point is inside solid terrain. Terrain is not a part, so the part overlap query cannot see
+-- it; read the voxel the point sits in instead. Water and air are open.
+local function insideTerrain(point)
+	local ok, solid = pcall(function()
+		local cell = terrain:WorldToCell(point)
+		local min = terrain:CellCenterToWorld(cell.X, cell.Y, cell.Z) - Vector3.new(2, 2, 2)
+		local materials, occupancy = terrain:ReadVoxels(Region3.new(min, min + Vector3.new(4, 4, 4)), 4)
+		local material = materials[1][1][1]
+		return occupancy[1][1][1] > 0.5 and material ~= Enum.Material.Air and material ~= Enum.Material.Water
+	end)
+	return ok and solid == true
+end
+
+-- Whether a point is buried in something solid: map parts or terrain. A candidate inside a wall passes
+-- every ray test (a ray that starts inside a part never hits it) yet is a nonsense place to claim a
+-- shot started. Glass and anything the game's passThrough lets a bullet through do not count.
 local function insideSolid(point, ignore)
 	insideParams.FilterDescendantsInstances = ignore
 	local store = shared.__kobaltPassThrough
 	local pass = store and store.original
 	for _, hit in workspace:GetPartBoundsInRadius(point, 0.6, insideParams) do
-		if hit.CanCollide and not collectionService:HasTag(hit, 'Glass') then
+		if hit ~= terrain and hit.CanCollide and not collectionService:HasTag(hit, 'Glass') then
 			local ok, passes = true, false
 			if pass then ok, passes = pcall(pass, hit) end
 			if not (ok and passes) then return true end
 		end
 	end
-	return false
+	return insideTerrain(point)
 end
 
--- Looks for open space past the wall on the line to the target. Shift Steps origins are spread evenly
--- from just outside the wall face to Shift Distance beyond it; the first one that is not inside the
--- wall, sees the target and has a clear arc is taken, so the claimed origin is the nearest honest one.
--- Returns candidate, its 1-based index, how many were judged, a reason, the per-candidate verdicts and
--- how far past the wall it landed. nil when nothing blocks the arc or no candidate works.
+-- Marches along the line to the target from just outside the wall face, one stud at a time, up to
+-- Shift Distance past the wall. Samples inside geometry (parts or terrain) or without a line to the
+-- target are skipped for free; each open sample with a line gets the full arc test, up to Shift Steps
+-- of them, and the first that passes is taken, so the claimed origin is the nearest honest one. Works
+-- through any number of walls and over terrain, because it looks for open space rather than assuming
+-- the first point past the wall is it.
+-- Returns candidate, its 1-based index, how many arcs were judged, a reason, the per-candidate
+-- verdicts and how far past the wall it landed. nil when nothing blocks the arc or nothing works.
 --
--- Cost: one arc walk for the wall, then up to Shift Steps candidates, cheapest test first. This runs
--- inside the FireServer hook, so it stays bounded by the settings.
+-- Cost: one arc walk for the wall, at most 48 cheap samples and Shift Steps arc walks. This runs inside
+-- the FireServer hook, so it stays bounded by the settings.
+local SHIFT_SAMPLE = 1
+local SHIFT_MAX_SAMPLES = 48
+
 local function shiftOrigin(origin, part, frac, target, ent, stats)
 	local reach = ShiftDistance.Value
 	if reach <= 0 then return nil, nil, 0, 'off' end
@@ -1437,24 +1540,27 @@ local function shiftOrigin(origin, part, frac, target, ent, stats)
 	local gap = math.max(bodyGap(ent, part), 5)
 	local wallDist = math.max((wall - origin):Dot(unit), 0)
 	local first = wallDist + SHIFT_EDGE
-	local last = length - gap
-	if last <= first then return nil, nil, 0, 'noRoom' end
-	local count = math.max(ShiftSteps.Value, 1)
-	local span = math.max(reach - SHIFT_EDGE, 0)
+	local last = math.min(length - gap, wallDist + reach)
+	if length - gap <= first then return nil, nil, 0, 'noRoom' end
+	local budget = math.max(ShiftSteps.Value, 1)
 	local cells = {}
-	for index = 1, count do
-		local dist = math.min(first + (count > 1 and span * (index - 1) / (count - 1) or 0), last)
+	local buried = 0
+	local dist = first
+	for _ = 1, SHIFT_MAX_SAMPLES do
+		if dist > last + 1e-3 or #cells >= budget then break end
 		local candidate = origin + unit * dist
-		local verdict = 'blocked'
 		if insideSolid(candidate, tests) then
-			verdict = 'inside'
-		elseif segmentClear(candidate, target, tests) and pointReachable(candidate, ent, part, frac, stats) then
-			verdict = 'ok'
+			buried += 1
+		elseif segmentClear(candidate, target, tests) then
+			if pointReachable(candidate, ent, part, frac, stats) then
+				cells[#cells + 1] = 'ok'
+				return candidate, #cells, #cells, 'ok', cells, dist - wallDist
+			end
+			cells[#cells + 1] = 'blocked'
 		end
-		cells[index] = verdict
-		if verdict == 'ok' then return candidate, index, index, 'ok', cells, dist - wallDist end
-		if dist >= last then break end
+		dist += SHIFT_SAMPLE
 	end
+	if #cells == 0 then cells[1] = buried > 0 and 'inside' or 'blocked' end
 	return nil, nil, #cells, 'blocked', cells
 end
 
@@ -1465,20 +1571,109 @@ local function installWeaponHooks()
 	local okHit, hitRemote = pcall(net.event, 'WeaponHit')
 	if not (okFire and fireRemote and okHit and hitRemote) then return end
 
+	-- Shots the game has already claimed a hit for, so Thick Bullet never sends a second claim.
+	local claimedShots, claimedCount = {}, 0
+
 	-- The game's own claim for a shot on an expanded hitbox lands on the inflated surface, which is
-	-- outside the part the server checks. Pull it back inside the real box.
+	-- outside the part the server checks. Pull it back inside the real box. Headshot Override moves a
+	-- body claim onto the head of the same character first.
 	kobalt.remoteFilters[hitRemote] = function(_, payload)
 		if type(payload) ~= 'table' then return end
+		if payload.shotId ~= nil then
+			claimedCount += 1
+			if claimedCount > 200 then
+				table.clear(claimedShots)
+				claimedCount = 1
+			end
+			claimedShots[payload.shotId] = true
+		end
 		local part = payload.part
 		if typeof(part) == 'Instance' and part:IsA('BasePart') and typeof(payload.hitPos) == 'Vector3' then
 			local ent = entitylib.getEntity(part.Parent)
-			if ent and expandedBy(ent, part) > 0 then
-				payload.hitPos = clampToTrueBox(ent, part, payload.hitPos)
+			if ent then
+				local head = ent.Head
+				if kobalt.headshotOverride and head and head.Parent and part ~= head and isEnemy(ent) then
+					payload.part = head
+					payload.hitPos = clampToTrueBox(ent, head, payload.hitPos)
+					part = head
+				end
+				if expandedBy(ent, part) > 0 then
+					payload.hitPos = clampToTrueBox(ent, part, payload.hitPos)
+				end
 			end
 		end
 	end
 
-	kobalt.remoteFilters[fireRemote] = function(_, payload)
+	-- Thick Bullet: the game's walk is a hairline ray, so a shot that passes beside a body claims
+	-- nothing. This walks the same arc with a sphere of the chosen radius and, if the game made no claim
+	-- of its own, sends one for the first enemy part the thick bullet touches before cover.
+	local function thickAssist(payload)
+		local radius = kobalt.thickBullet
+		if not (radius and radius > 0 and type(payload) == 'table' and ballistics) then return end
+		local origin, dir, id = payload.origin, payload.dir, payload.shotId
+		if not (typeof(origin) == 'Vector3' and typeof(dir) == 'Vector3' and dir.Magnitude > 0.0001 and id ~= nil) then return end
+		local stats = weaponStats()
+		local v0 = (stats and type(stats.v0) == 'number' and stats.v0 > 1) and stats.v0 or FALLBACK_SPEED
+		local drag = (stats and type(stats.drag) == 'number') and stats.drag or 0
+		dir = dir.Unit
+		task.spawn(function()
+			local params = RaycastParams.new()
+			params.FilterType = Enum.RaycastFilterType.Exclude
+			local ignore = table.clone(bulletExclude())
+			local tracers = workspace:FindFirstChild('__vapeTracers')
+			if tracers then ignore[#ignore + 1] = tracers end
+			local store = shared.__kobaltPassThrough
+			local pass = store and store.original
+			local limit = maxFlight(stats, v0, drag)
+			local previous, t = origin, 0
+			while t < limit - 1e-4 do
+				local nextT = math.min(t + 0.06, limit)
+				local ok, point = pcall(ballistics.position, origin, dir, v0, drag, nextT)
+				if not (ok and typeof(point) == 'Vector3') then return end
+				local from = previous
+				for _ = 1, 6 do
+					local offset = point - from
+					if offset.Magnitude < 0.001 then break end
+					params.FilterDescendantsInstances = ignore
+					local hit = workspace:Spherecast(from, radius, offset, params)
+					if not hit then break end
+					local inst = hit.Instance
+					local passes = collectionService:HasTag(inst, 'Glass')
+					if not passes and pass then
+						local okPass, value = pcall(pass, inst)
+						passes = okPass and value
+					end
+					if not passes then
+						local model = inst:FindFirstAncestorOfClass('Model')
+						local ent = model and entitylib.getEntity(model)
+						if ent and inst:IsA('BasePart') and eligible(ent) then
+							local span = (point - previous).Magnitude
+							local share = span > 0.0001 and math.clamp((hit.Position - previous).Magnitude / span, 0, 1) or 1
+							local fly = t + (nextT - t) * share
+							-- Give the game's own walk the time it needs to claim first.
+							task.wait(fly + 0.3)
+							if claimedShots[id] or not alive() then return end
+							claimedShots[id] = true
+							kobalt.fireServer(hitRemote, {
+								shotId = id,
+								part = inst,
+								hitPos = hit.Position,
+								hitNormal = hit.Normal,
+								fly = fly,
+								pellet = 1
+							})
+						end
+						return
+					end
+					ignore[#ignore + 1] = inst
+					from = hit.Position + offset.Unit * 0.05
+				end
+				previous, t = point, nextT
+			end
+		end)
+	end
+
+	local function shape(_, payload)
 		local shot = pendingShot
 		pendingShot = nil
 		kobalt.tracerHint = nil
@@ -1568,6 +1763,11 @@ local function installWeaponHooks()
 		end
 		-- For hit effects, when the tracer's own endpoint is not the target (blocked, pierced).
 		kobalt.lastShotTarget = {entity = shot.entity, point = target, at = os.clock()}
+	end
+
+	kobalt.remoteFilters[fireRemote] = function(self, payload)
+		shape(self, payload)
+		pcall(thickAssist, payload)
 	end
 end
 
@@ -1837,16 +2037,19 @@ local function drawBrackets(box, colour)
 	end
 end
 
-local function colorHSV(slider, alpha)
-	local h, s, v = slider.Hue or 0, slider.Sat or 1, slider.Value or 1
-	return Color3.fromHSV(h, s, v), alpha or 1
-end
-
 local function hideShiftBar()
 	for _, obj in shiftBar do
 		obj.Visible = false
 	end
 end
+
+-- Fixed palette: dark glass track, one cell per tested origin.
+local BAR_WIDTH, BAR_HEIGHT, BAR_PAD, BAR_GAP = 156, 8, 3, 3
+local BAR_TRACK = Color3.fromRGB(12, 14, 20)
+local BAR_IDLE = Color3.fromRGB(44, 50, 64)
+local BAR_LANDED = Color3.fromRGB(72, 224, 168)
+local BAR_BLOCKED = Color3.fromRGB(232, 92, 104)
+local BAR_BURIED = Color3.fromRGB(244, 176, 66)
 
 local function drawShiftBar(aim, y, radius)
 	if not shiftBar.track then return y end
@@ -1863,25 +2066,18 @@ local function drawShiftBar(aim, y, radius)
 		return y
 	end
 
-	local width, height = ShiftBarWidth.Value, ShiftBarHeight.Value
-	local pad, gapPx = 3, 3
 	local count = math.clamp(shiftPreview.steps, 1, SHIFT_BAR_CELLS)
 	local cells = shiftPreview.cells
 	local found = shiftPreview.found
 	local flash = fired and math.clamp(1 - (now - shiftAt) / 0.65, 0, 1) or 0
-	local trackC = colorHSV(ShiftTrackColor, 1)
-	local armedC = colorHSV(ShiftFillColor, 1)
-	local accentC = colorHSV(ShiftAccentColor, 1)
-	local glowC = colorHSV(ShiftGlowColor, 1)
 
-	-- Readout above the pill: where the origin landed, or why nothing did.
 	local text, textColour
 	if found > 0 then
-		text, textColour = ('SHIFT  +%.1f studs'):format(shiftPreview.past), accentC:Lerp(Color3.new(1, 1, 1), flash * 0.5)
+		text, textColour = ('SHIFT  +%.1f studs'):format(shiftPreview.past), BAR_LANDED:Lerp(Color3.new(1, 1, 1), flash * 0.5)
 	elseif SHIFT_REASON[shiftPreview.reason] then
-		text, textColour = SHIFT_REASON[shiftPreview.reason]:gsub('NO LINE  ', 'NO ORIGIN  '), BLOCKED_COLOUR
+		text, textColour = SHIFT_REASON[shiftPreview.reason]:gsub('NO LINE  ', 'NO ORIGIN  '), BAR_BLOCKED
 	else
-		text, textColour = 'SHIFT  searching', armedC
+		text, textColour = 'SHIFT  scanning', Color3.fromRGB(170, 180, 198)
 	end
 	local label = shiftBar.label
 	label.Text = text
@@ -1889,47 +2085,42 @@ local function drawShiftBar(aim, y, radius)
 	label.Position = Vector2.new(aim.X - label.TextBounds.X / 2, y + 4)
 	label.Visible = true
 
-	-- A pill of one cell per candidate origin, nearest the wall on the left. Landed cell glows in the
-	-- accent colour, cells that were tried and failed are red (amber when the spot was inside the wall),
-	-- the rest are dim until the search reaches them.
 	local top = y + 4 + 16
-	local totalH = height + pad * 2
-	local x = aim.X - width / 2
-	local halo = found > 0 and accentC or (shiftPreview.tested > 0 and BLOCKED_COLOUR or glowC)
+	local totalH = BAR_HEIGHT + BAR_PAD * 2
+	local x = aim.X - BAR_WIDTH / 2
+	local halo = found > 0 and BAR_LANDED or (cells[1] == 'inside' and BAR_BURIED or (shiftPreview.tested > 0 and BAR_BLOCKED or BAR_IDLE))
 
-	shiftBar.glow.Size = Vector2.new(width + 6, totalH + 6)
-	shiftBar.glow.Position = Vector2.new(x - 3, top - 3)
+	shiftBar.glow.Size = Vector2.new(BAR_WIDTH + 4, totalH + 4)
+	shiftBar.glow.Position = Vector2.new(x - 2, top - 2)
 	shiftBar.glow.Color = halo
-	shiftBar.glow.Transparency = 0.18 + 0.5 * (1 - flash)
+	shiftBar.glow.Transparency = 0.3 + 0.45 * flash
 	shiftBar.glow.Visible = true
 
-	shiftBar.track.Size = Vector2.new(width, totalH)
+	shiftBar.track.Size = Vector2.new(BAR_WIDTH, totalH)
 	shiftBar.track.Position = Vector2.new(x, top)
-	shiftBar.track.Color = trackC
-	shiftBar.track.Transparency = 0.92
+	shiftBar.track.Color = BAR_TRACK
+	shiftBar.track.Transparency = 0.94
 	shiftBar.track.Visible = true
 
-	local cellW = (width - pad * 2 - gapPx * (count - 1)) / count
+	local cellW = (BAR_WIDTH - BAR_PAD * 2 - BAR_GAP * (count - 1)) / count
 	for index = 1, SHIFT_BAR_CELLS do
 		local cell = shiftBar['cell' .. index]
 		if cell then
 			cell.Visible = index <= count
 			if index <= count then
 				local verdict = cells[index]
-				local colour
+				local colour = BAR_IDLE
 				if verdict == 'ok' then
-					colour = accentC:Lerp(Color3.new(1, 1, 1), flash * 0.45)
+					colour = BAR_LANDED:Lerp(Color3.new(1, 1, 1), flash * 0.4)
 				elseif verdict == 'blocked' then
-					colour = BLOCKED_COLOUR
+					colour = BAR_BLOCKED
 				elseif verdict == 'inside' then
-					colour = WARN_COLOUR
-				else
-					colour = trackC:Lerp(armedC, 0.22)
+					colour = BAR_BURIED
 				end
-				cell.Size = Vector2.new(math.max(cellW, 2), height)
-				cell.Position = Vector2.new(x + pad + (index - 1) * (cellW + gapPx), top + pad)
+				cell.Size = Vector2.new(math.max(cellW, 2), BAR_HEIGHT)
+				cell.Position = Vector2.new(x + BAR_PAD + (index - 1) * (cellW + BAR_GAP), top + BAR_PAD)
 				cell.Color = colour
-				cell.Transparency = verdict and 1 or 0.55
+				cell.Transparency = verdict and 1 or 0.5
 			end
 		end
 	end
@@ -2304,45 +2495,7 @@ ShiftBar = SilentAim:CreateToggle({
 	Name = 'Shift Bar',
 	Default = true,
 	Function = syncDrawings,
-	Tooltip = 'One cell per tested origin: red blocked, amber inside the wall, accent where it landed'
-})
-ShiftBarWidth = SilentAim:CreateSlider({
-	Name = 'Bar Width',
-	Min = 80,
-	Max = 220,
-	Default = 148,
-	Suffix = ' px',
-	Darker = true
-})
-ShiftBarHeight = SilentAim:CreateSlider({
-	Name = 'Bar Height',
-	Min = 4,
-	Max = 14,
-	Default = 7,
-	Suffix = ' px',
-	Darker = true
-})
-ShiftTrackColor = SilentAim:CreateColorSlider({
-	Name = 'Bar Track',
-	Function = function() end,
-	Darker = true
-})
-ShiftFillColor = SilentAim:CreateColorSlider({
-	Name = 'Bar Fill',
-	Function = function() end,
-	Darker = true,
-	Tooltip = 'Search progress and armed state'
-})
-ShiftAccentColor = SilentAim:CreateColorSlider({
-	Name = 'Bar Accent',
-	Function = function() end,
-	Darker = true,
-	Tooltip = 'Cap and flash when a shot actually shifts'
-})
-ShiftGlowColor = SilentAim:CreateColorSlider({
-	Name = 'Bar Glow',
-	Function = function() end,
-	Darker = true
+	Tooltip = 'One cell per tested origin: red blocked, amber inside cover, green where it landed'
 })
 FovCircle = SilentAim:CreateToggle({
 	Name = 'FOV Circle',
@@ -2456,10 +2609,11 @@ local MOVE_PENALTIES = {'Walk', 'Run', 'Jump', 'VehicleSpread'}
 
 local STAT_KEYS = {'recoil', 'aimPunch', 'v0', 'drag', 'sway', 'equipTime', 'adsTime', 'tbs', 'tbsByMode'}
 local savedStats = {}
-local flags = {spread = false, recoil = false, drop = false, flinch = false, instant = false, sway = false, equip = false, ads = false, rate = 1, bloom = false, moveSpread = false}
+local flags = {spread = false, recoil = false, drop = false, flinch = false, instant = false, sway = false, equip = false, ads = false, rate = 1, bloom = false, moveSpread = false, speed = 1, headshot = false, thick = 0}
 local ready = false
 local NoMoveSpread
 local GunMods, NoSpread, NoRecoil, NoDrop, NoFlinch, NoSway, InstantEquip, InstantADS, InstantBullet, FireRate, NoBloom, Zeroing
+local FastBullet, BulletSpeed, HeadshotOverride, ThickBullet, BulletThickness
 
 -- Also used for Zeroing slider
 local WeaponService
@@ -2529,6 +2683,9 @@ local function patch(stats)
 	end
 	if flags.instant and saved.v0 then
 		stats.v0, stats.drag = 100000, 0
+	elseif flags.speed > 1 and saved.v0 then
+		-- Faster, not instant: the same arc and drag, started at a higher muzzle speed.
+		stats.v0 = saved.v0 * flags.speed
 	end
 	if flags.sway and saved.sway then stats.sway = 0 end
 	if flags.equip and saved.equipTime then stats.equipTime = 0 end
@@ -2559,6 +2716,8 @@ local function applyFunctions()
 	-- aim redirect, which shares the same chokepoint.
 	kobalt.noSpread = flags.spread
 	kobalt.noDrop = flags.drop
+	kobalt.headshotOverride = flags.headshot
+	kobalt.thickBullet = flags.thick > 0 and flags.thick or nil
 	if moveSaved and WeaponConfig then
 		for _, key in MOVE_PENALTIES do
 			if moveSaved[key] ~= nil then
@@ -2587,7 +2746,10 @@ local function applyAll()
 		ads = on and InstantADS.Enabled or false,
 		rate = on and FireRate.Value or 1,
 		bloom = on and NoBloom.Enabled or false,
-		moveSpread = on and NoMoveSpread.Enabled or false
+		moveSpread = on and NoMoveSpread.Enabled or false,
+		speed = (on and FastBullet.Enabled) and BulletSpeed.Value or 1,
+		headshot = on and HeadshotOverride.Enabled or false,
+		thick = (on and ThickBullet.Enabled) and BulletThickness.Value or 0
 	}
 	applyFunctions()
 	-- A weapon equipped before we loaded never went through our get() wrapper, so patch it directly.
@@ -2633,6 +2795,41 @@ NoMoveSpread = GunMods:CreateToggle({
 	Name = 'No Move Spread',
 	Function = applyAll,
 	Tooltip = 'Walking, running, jumping and vehicles stop widening spread. Crouch and prone bonuses stay'
+})
+FastBullet = GunMods:CreateToggle({
+	Name = 'Fast Bullet',
+	Function = applyAll,
+	Tooltip = 'Raises muzzle speed by the Bullet Speed multiplier. Faster than stock but not instant; ignored while Instant Bullet is on'
+})
+BulletSpeed = GunMods:CreateSlider({
+	Name = 'Bullet Speed',
+	Min = 1,
+	Max = 4,
+	Decimal = 10,
+	Default = 2,
+	Function = applyAll,
+	Suffix = 'x',
+	Darker = true
+})
+HeadshotOverride = GunMods:CreateToggle({
+	Name = 'Headshot Override',
+	Function = applyAll,
+	Tooltip = 'A hit claim on an enemy body is rewritten to land on that enemy\'s head. The server may still judge it against its own replay'
+})
+ThickBullet = GunMods:CreateToggle({
+	Name = 'Thick Bullet',
+	Function = applyAll,
+	Tooltip = 'Walks the bullet arc with a sphere instead of a hairline; if it brushes an enemy the game missed, sends the claim itself'
+})
+BulletThickness = GunMods:CreateSlider({
+	Name = 'Thickness',
+	Min = 0.2,
+	Max = 2,
+	Decimal = 10,
+	Default = 0.6,
+	Function = applyAll,
+	Suffix = ' studs',
+	Darker = true
 })
 Zeroing = GunMods:CreateSlider({
 	Name = 'Zeroing',
