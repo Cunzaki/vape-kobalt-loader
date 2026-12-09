@@ -622,7 +622,8 @@ pcall(function() vehicleService = require(relocated.Gameplay.VehicleSystem.Syste
 ballistics = kobalt.ballistics
 
 local FALLBACK_SPEED = 2222
-local SilentAim, Target, Range, MaxAngle, HitChance, AimPart, VisibleOnly
+local SilentAim, Target, Range, FovRadius, HitChance, AimPart, VisibleOnly, LeadOffset
+local AutoFire
 local Priority, Sticky
 local FovCircle, FovColor, FollowMouse, StatusText, Marker, MarkerColor, Snapline, Debug
 
@@ -636,12 +637,10 @@ local optionsReady = false
 
 -- ── Aim reference ────────────────────────────────────────────────────────────
 --
--- The angle test is measured from wherever the cursor is rather than from the middle of the
+-- The FOV test is measured from wherever the cursor is rather than from the middle of the
 -- screen, so the circle drawn around the cursor is genuinely the set of targets that can be
 -- taken. While the mouse is locked -- which is every first-person moment -- GetMouseLocation
 -- already sits at the centre, so this changes nothing there and only shows up with a free cursor.
-
-local guiService = cloneref(game:GetService('GuiService'))
 
 local function aimScreenPoint(camera)
 	local viewport = camera.ViewportSize
@@ -653,16 +652,34 @@ local function aimScreenPoint(camera)
 	return point
 end
 
--- The direction the angle limit is measured along. ViewportPointToRay takes coordinates with the
--- topbar inset already removed, which GetMouseLocation includes.
-local function aimReference(camera, camDir)
-	local point = aimScreenPoint(camera)
-	local inset = guiService:GetGuiInset()
-	local ok, ray = pcall(camera.ViewportPointToRay, camera, point.X - inset.X, point.Y - inset.Y)
-	if ok and typeof(ray) == 'Ray' and ray.Direction.Magnitude > 0.0001 then
-		return ray.Direction.Unit
+-- The FOV is the circle on screen, in pixels: a target is in it when its body projects inside the
+-- circle drawn around the aim point. At the slider's maximum there is no circle and any direction
+-- counts. Drawing, WorldToViewportPoint and GetMouseLocation all use viewport pixels, so the test
+-- and the circle are the same shape.
+local FOV_MAX = 1000
+
+local function fovUnlimited()
+	return FovRadius.Value >= FOV_MAX
+end
+
+-- Smallest pixel distance from `aim` to any of the points, or nil when all are behind the camera.
+local function screenDistance(camera, aim, points)
+	local best
+	for _, world in points do
+		local screen = camera:WorldToViewportPoint(world)
+		if screen.Z > 0 then
+			local d = (Vector2.new(screen.X, screen.Y) - aim).Magnitude
+			if not best or d < best then best = d end
+		end
 	end
-	return camDir
+	return best
+end
+
+-- Head, root and aim point: the target counts as soon as any of its body is inside the circle.
+local function bodyPoints(ent, point)
+	local list = {ent.RootPart.Position, ent.Head.Position}
+	if point then list[3] = point end
+	return list
 end
 
 -- ── Target selection ─────────────────────────────────────────────────────────
@@ -684,14 +701,26 @@ local function weaponStats()
 	return ok and type(stats) == 'table' and stats or nil
 end
 
--- fireOne caps the walk at stats.range (WeaponStats / fireOne:1535). Match that so targets past it
--- are never taken while a gun is out.
-local function aimRange()
-	local stats = weaponStats()
-	if stats and type(stats.range) == 'number' and stats.range > 0 then
-		return stats.range
+-- How far this weapon can really reach. fireOne despawns the bullet at
+-- min(timeFor(v0, drag, range), 4) s (:1535) and drag caps distance at v0/drag. WeaponStats falls back
+-- to Range = 1000 m for any gun whose config omits it, so stats.range alone let some guns lock onto
+-- players across the map. The Range slider is a hard cap on top of the weapon's reach.
+local function weaponReach(stats)
+	if not (stats and stats.isGun and type(stats.v0) == 'number' and stats.v0 > 1) then return nil end
+	local range = (type(stats.range) == 'number' and stats.range > 0) and stats.range or math.huge
+	local drag = type(stats.drag) == 'number' and stats.drag or 0
+	local limit = 4
+	if ballistics and ballistics.timeFor and range < math.huge then
+		local ok, t = pcall(ballistics.timeFor, stats.v0, drag, range)
+		if ok and type(t) == 'number' then limit = math.min(t, 4) end
 	end
-	return Range.Value
+	local reach = drag < 1e-4 and stats.v0 * limit or stats.v0 / drag * (1 - math.exp(-drag * limit))
+	return math.min(range, reach)
+end
+
+local function aimRange()
+	local reach = weaponReach(weaponStats())
+	return reach and math.min(reach, Range.Value) or Range.Value
 end
 
 local shiftParams = RaycastParams.new()
@@ -923,11 +952,12 @@ local function motionOf(ent)
 	return velocity
 end
 
--- Collects every eligible enemy with the numbers each priority mode needs, so the scan walks the
--- entity list once no matter which mode is selected and the vision ray is only paid for when
--- something actually depends on it.
-local function candidates(origin, aimDir)
-	local limit = math.rad(MaxAngle.Value / 2)
+-- Collects every eligible enemy inside range and the FOV circle. The cheap tests (distance, screen
+-- position) run first so the zone rays are only paid for targets that can actually be taken.
+-- `score` is the pixel distance from the aim point, which is what Crosshair priority sorts on.
+local function candidates(origin, camera, aim)
+	local radius = FovRadius.Value
+	local unlimited = fovUnlimited()
 	local range = aimRange()
 	local needVision = VisibleOnly.Enabled
 	local found = {}
@@ -936,16 +966,16 @@ local function candidates(origin, aimDir)
 
 	for _, ent in entitylib.List do
 		if not eligible(ent) then continue end
+		local rootDist = (ent.RootPart.Position - origin).Magnitude
+		if rootDist > range + 4 then continue end
+		local score = screenDistance(camera, aim, bodyPoints(ent))
+		if not unlimited and not (score and score <= radius) then continue end
+
 		local part, frac, clear = aimPart(ent, origin, stats)
 		if not part then continue end
-
 		local point = pointOn(ent, part, frac)
-		local offset = point - origin
-		local dist = offset.Magnitude
+		local dist = (point - origin).Magnitude
 		if dist < 0.5 or dist > range then continue end
-
-		local angle = math.acos(math.clamp(aimDir:Dot(offset / dist), -1, 1))
-		if angle > limit then continue end
 		if needVision then
 			if clear == nil then clear = canSee(origin, part, point) end
 			if not clear then continue end
@@ -956,7 +986,8 @@ local function candidates(origin, aimDir)
 			part = part,
 			frac = frac,
 			dist = dist,
-			angle = angle,
+			-- Behind the camera only happens with no circle; those rank after everything on screen.
+			score = score or (1e6 + dist),
 			health = (ent.Humanoid and ent.Humanoid.Health) or math.huge
 		}
 	end
@@ -968,28 +999,26 @@ local function better(a, b, mode)
 	if mode == 'Distance' then return a.dist < b.dist end
 	if mode == 'Health' then
 		if a.health ~= b.health then return a.health < b.health end
-		return a.angle < b.angle
+		return a.score < b.score
 	end
-	return a.angle < b.angle
+	return a.score < b.score
 end
 
--- Same fields as candidates() returns; built for one entity (sticky / marker) without the cone
--- filter. Aim still only fires through pickTarget() when the entity is inside the cone.
-local function entityPick(ent, origin, aimDir)
+-- Same fields as candidates() returns, for one entity (the sticky hold) without the circle test.
+local function entityPick(ent, origin, camera, aim)
 	if not eligible(ent) then return nil end
 	local stats = AimPart.Value == 'Auto' and weaponStats() or nil
 	local part, frac = aimPart(ent, origin, stats)
 	if not (part and part.Parent) then return nil end
 	local point = pointOn(ent, part, frac)
-	local offset = point - origin
-	local dist = offset.Magnitude
+	local dist = (point - origin).Magnitude
 	if dist < 0.5 then return nil end
 	return {
 		entity = ent,
 		part = part,
 		frac = frac,
 		dist = dist,
-		angle = math.acos(math.clamp(aimDir:Dot(offset / dist), -1, 1)),
+		score = screenDistance(camera, aim, bodyPoints(ent, point)) or (1e6 + dist),
 		health = (ent.Humanoid and ent.Humanoid.Health) or math.huge
 	}
 end
@@ -997,12 +1026,11 @@ end
 -- Keeps the chosen enemy for a moment after they stop being the best pick. Without this the
 -- target flickers between two people standing near each other, every shot goes somewhere
 -- different, and the indicator is unreadable.
-local function pickTarget(origin, aimDir)
-	local list = candidates(origin, aimDir)
+local function pickTarget(origin, camera, aim)
+	local list = candidates(origin, camera, aim)
 	local now = os.clock()
 	if #list == 0 then
-		-- Weapon sway / getStats can empty the cone for a frame. Keep the lock for the marker; do not
-		-- return a pick here or aimSolve would shoot outside Max Angle.
+		-- Keep the lock for the marker; do not return a pick here or a shot would leave the circle.
 		if not (lockedTarget and now < lockedUntil and eligible(lockedTarget)) then
 			lockedTarget = nil
 			lockedUntil = 0
@@ -1018,8 +1046,7 @@ local function pickTarget(origin, aimDir)
 		if option.entity == lockedTarget then held = option end
 	end
 
-	-- The hold window only refreshes while the locked target is still the natural pick. This runs
-	-- every frame now, so refreshing it unconditionally would hold a target forever.
+	-- The hold window only refreshes while the locked target is still the natural pick.
 	if best.entity == lockedTarget then
 		lockedUntil = now + Sticky.Value
 	elseif held and now < lockedUntil then
@@ -1109,14 +1136,57 @@ end
 
 -- ── Solver ───────────────────────────────────────────────────────────────────
 
--- Lead and drop come from the game's own Ballistics helpers, the same code the server replays:
--- intercept finds where the target will be when the bullet gets there, aimDir aims at that point
--- with the drop compensated. Only the velocity fed in is ours: a blend of the replicated and the
--- measured velocity, with no vertical component for a target that is not actually airborne.
+-- Solved exactly against the game's own arc. Ballistics.position puts the bullet at
+--   origin + dir * dist(v0, drag, t) - (0, G t^2 / 2, 0)
+-- so it reaches P at time t when dir points at P raised by G t^2 / 2 and t = timeFor(|raised - origin|).
+-- P is the target's position at that same t, so lead and drop are iterated together until t settles.
+-- The game's intercept + aimDir run 4 and 3 fixed passes, each from a different distance, which leaves
+-- a small error that grows with range. G is Ballistics.G, the constant the server replays with.
+-- Lead Offset adds time on top of the flight for replication delay.
+local groundParams = RaycastParams.new()
+groundParams.FilterType = Enum.RaycastFilterType.Exclude
+
 local function solveDirection(origin, part, frac, ent, stats)
 	local v0 = (stats and type(stats.v0) == 'number' and stats.v0 > 1) and stats.v0 or FALLBACK_SPEED
 	local drag = (stats and type(stats.drag) == 'number') and stats.drag or 0
 	local point = pointOn(ent, part, frac)
+	local G = ballistics and type(ballistics.G) == 'number' and ballistics.G or nil
+
+	if G and ballistics.timeFor and ent.RootPart then
+		local velocity = motionOf(ent)
+		local extra = (LeadOffset and LeadOffset.Value or 0) / 1000
+		-- A falling target stops at the floor; it does not keep dropping through it.
+		local floorY
+		if velocity.Y < 0 then
+			local root = ent.RootPart
+			groundParams.FilterDescendantsInstances = ignoreList(part)
+			local hit = workspace:Raycast(root.Position, Vector3.new(0, -300, 0), groundParams)
+			if hit then
+				floorY = hit.Position.Y + (point.Y - (root.Position.Y - (ent.HipHeight or 3)))
+			end
+		end
+		local flight, predicted, raised = 0, point, point
+		local solved = false
+		for _ = 1, 16 do
+			predicted = point + velocity * (flight + extra)
+			if floorY and predicted.Y < floorY then
+				predicted = Vector3.new(predicted.X, floorY, predicted.Z)
+			end
+			raised = predicted + Vector3.new(0, 0.5 * G * flight * flight, 0)
+			local ok, time = pcall(ballistics.timeFor, v0, drag, (raised - origin).Magnitude)
+			if not (ok and type(time) == 'number') then break end
+			local settled = math.abs(time - flight) < 1e-5
+			flight = time
+			if settled then
+				solved = true
+				break
+			end
+		end
+		local offset = raised - origin
+		if solved and offset.Magnitude > 0.0001 then
+			return offset.Unit, predicted
+		end
+	end
 
 	if ballistics and ballistics.intercept then
 		local velocity = ent.RootPart and motionOf(ent) or Vector3.zero
@@ -1162,7 +1232,7 @@ local function aimSolve(camDir)
 	local pick = livePick
 	if not (pick and not pick.stickyOnly and os.clock() - pick.at < 0.15 and pick.part.Parent
 		and pick.entity.Alive ~= false and eligible(pick.entity)) then
-		pick = pickTarget(origin, aimReference(camera, unit))
+		pick = pickTarget(origin, camera, aimScreenPoint(camera))
 	end
 	if not pick then return nil end
 
@@ -1378,18 +1448,13 @@ local IDLE_COLOUR = Color3.fromRGB(150, 160, 175)
 
 -- Whether the locked target can actually be shot from where the bullet will leave. Worth saying
 local function visibilityState()
-	local ent = lockedTarget
-	if not (SilentAim.Enabled and ent) then return nil end
+	if not SilentAim.Enabled then return nil end
+	-- This frame's pick, already solved from this frame's camera and shot origin.
+	local pick = livePick
+	if not (pick and pick.origin and pick.part and pick.part.Parent) then return nil end
+	local ent = pick.entity
 	if not (ent.Character and ent.Character.Parent) then return nil end
-	local camera = workspace.CurrentCamera
-	if not camera then return nil end
-
-	local camPos, camDir = aimRay()
-	if not camPos then return nil end
-	local origin = shotOrigin(camPos, camDir)
-	local part, frac = aimPart(ent, origin, AimPart.Value == 'Auto' and weaponStats() or nil)
-	if not (part and part.Parent) then return nil end
-	if canSee(origin, part, pointOn(ent, part, frac)) then
+	if canSee(pick.origin, pick.part, pointOn(ent, pick.part, pick.frac)) then
 		return 'VISIBLE', CLEAR_COLOUR
 	end
 	return 'NO LINE', BLOCKED_COLOUR
@@ -1492,9 +1557,10 @@ local function liveScan(camera)
 		return
 	end
 	local origin = shotOrigin(camPos, camDir)
-	local pick = pickTarget(origin, aimReference(camera, camDir))
+	local aim = aimScreenPoint(camera)
+	local pick = pickTarget(origin, camera, aim)
 	if not pick and lockedTarget and os.clock() < lockedUntil then
-		local hold = entityPick(lockedTarget, origin, camDir)
+		local hold = entityPick(lockedTarget, origin, camera, aim)
 		if hold then
 			hold.stickyOnly = true
 			pick = hold
@@ -1508,6 +1574,7 @@ local function liveScan(camera)
 		return
 	end
 	pick.at = os.clock()
+	pick.origin = origin
 	pick.stickyOnly = pick.stickyOnly == true
 	livePick = pick
 	local _, point = solveDirection(origin, pick.part, pick.frac, pick.entity, weaponStats())
@@ -1527,12 +1594,11 @@ local function drawFrame()
 	liveScan(camera)
 
 	if fovCircle then
-		-- A cone at or past 180 degrees covers the whole screen, so there is no circle to draw.
-		local show = SilentAim.Enabled and MaxAngle.Value < 180
+		-- At the slider maximum there is no circle: every direction is in.
+		local show = SilentAim.Enabled and not fovUnlimited()
 		fovCircle.Visible = show
 		if show then
-			local halfFov = math.rad(camera.FieldOfView / 2)
-			radius = math.tan(math.rad(MaxAngle.Value / 2)) / math.tan(halfFov) * (viewport.Y / 2)
+			radius = FovRadius.Value
 			fovCircle.Position = aim
 			fovCircle.Radius = radius
 			fovCircle.Color = Color3.fromHSV(FovColor.Hue, FovColor.Sat, FovColor.Value)
@@ -1543,16 +1609,21 @@ local function drawFrame()
 	-- corner you have to look away to read.
 	local stackY = aim.Y + math.max(radius, 14) + 6
 	if status.vis then
-		local y = stackY
 		local visText, visColour = visibilityState()
-		status.vis.Visible = visText ~= nil
-		if visText then
-			status.vis.Text = visText
-			status.vis.Color = visColour
-			status.vis.Position = Vector2.new(aim.X - status.vis.TextBounds.X / 2, y)
-			y += 15
+		local show = visText ~= nil
+		status.vis.Visible, status.bg.Visible, status.edge.Visible = show, show, show
+		if show then
+			local text = status.vis
+			text.Text = visText
+			text.Color = visColour
+			local bounds = text.TextBounds
+			local w, h = bounds.X + 24, bounds.Y + 10
+			local x = aim.X - w / 2
+			status.bg.Position, status.bg.Size = Vector2.new(x, stackY), Vector2.new(w, h)
+			status.edge.Position, status.edge.Size = Vector2.new(x, stackY), Vector2.new(w, h)
+			status.edge.Color = visColour
+			text.Position = Vector2.new(aim.X - bounds.X / 2, stackY + 5)
 		end
-		stackY = y
 	end
 
 	if not marker.label then return end
@@ -1617,8 +1688,72 @@ local function hideAll()
 	for _, obj in status do obj.Visible = false end
 end
 
+-- ── Auto Fire ────────────────────────────────────────────────────────────────
+-- Pulls the trigger through real mouse input, so the game's own Fire binding, fire rate, ammo and
+-- reload logic all apply as if you clicked. Taps at the weapon's time-between-shots: a tap fires
+-- one shot on semi, bolt and burst guns and keeps an automatic going at full rate. Only fires while
+-- a gun is out and the locked target has a clear line from where the bullet leaves.
+local vim
+pcall(function() vim = game:GetService('VirtualInputManager') end)
+local triggerDown, tapAt = false, 0
+local TAP_HOLD = 0.035
+
+local function setTrigger(down)
+	if down == triggerDown then return end
+	triggerDown = down
+	if down and mouse1press then return pcall(mouse1press) end
+	if not down and mouse1release then return pcall(mouse1release) end
+	if vim then
+		pcall(function()
+			local p = inputService:GetMouseLocation()
+			vim:SendMouseButtonEvent(p.X, p.Y, 0, down, game, 0)
+		end)
+	end
+end
+
+local function menuOpen()
+	local ok, open = pcall(function()
+		local gui = vape.gui and vape.gui:FindFirstChild('ClickGui', true)
+		return gui and gui.Visible
+	end)
+	return ok and open == true
+end
+
+local function autoFireTarget()
+	if not (optionsReady and SilentAim.Enabled and AutoFire.Enabled) then return nil end
+	if inputService:GetFocusedTextBox() or menuOpen() then return nil end
+	local stats = weaponStats()
+	if not (stats and stats.isGun) then return nil end
+	if weaponService then
+		local okR, reloading = pcall(weaponService.isReloading)
+		if okR and reloading then return nil end
+		local okA, ammo = pcall(weaponService.getAmmo)
+		if okA and type(ammo) == 'number' and ammo <= 0 then return nil end
+	end
+	local pick = livePick
+	if not (pick and not pick.stickyOnly and pick.origin and pick.part.Parent and eligible(pick.entity)) then return nil end
+	if not canSee(pick.origin, pick.part, pointOn(pick.entity, pick.part, pick.frac)) then return nil end
+	return stats
+end
+
+local function autoFire()
+	local stats = autoFireTarget()
+	local now = os.clock()
+	if triggerDown then
+		if not stats or now - tapAt >= TAP_HOLD then setTrigger(false) end
+		return
+	end
+	if not stats then return end
+	local tbs = type(stats.tbs) == 'number' and stats.tbs or 0.1
+	if now - tapAt >= math.max(tbs, TAP_HOLD * 2) then
+		tapAt = now
+		setTrigger(true)
+	end
+end
+
 local warnedAt = 0
 local function redraw()
+	pcall(autoFire)
 	local ok, err = pcall(drawFrame)
 	if ok then return end
 	pcall(hideAll)
@@ -1631,7 +1766,7 @@ end
 
 local function syncDrawings()
 	if not optionsReady then return end
-	local want = alive() and (FovCircle.Enabled or Marker.Enabled or StatusText.Enabled)
+	local want = alive() and (FovCircle.Enabled or Marker.Enabled or StatusText.Enabled or (AutoFire and AutoFire.Enabled))
 	if not want then return removeDrawings() end
 
 	if FovCircle.Enabled and not fovCircle then
@@ -1646,15 +1781,29 @@ local function syncDrawings()
 	end
 
 	if StatusText.Enabled and not status.vis then
-		for _, key in {'vis'} do
-			local text = Drawing.new('Text')
-			text.Size = 13
-			text.Center = false
-			text.Outline = true
-			text.Transparency = 1
-			text.Visible = false
-			status[key] = text
-		end
+		local bg = Drawing.new('Square')
+		bg.Filled = true
+		bg.Color = Color3.fromRGB(10, 12, 18)
+		bg.Transparency = 0.75
+		bg.Visible = false
+		pcall(function() bg.ZIndex = 1 end)
+		status.bg = bg
+		local edge = Drawing.new('Square')
+		edge.Filled = false
+		edge.Thickness = 2
+		edge.Transparency = 1
+		edge.Visible = false
+		pcall(function() edge.ZIndex = 2 end)
+		status.edge = edge
+		local text = Drawing.new('Text')
+		text.Size = 22
+		text.Center = false
+		text.Outline = true
+		text.Transparency = 1
+		text.Visible = false
+		pcall(function() text.Font = 2 end)
+		pcall(function() text.ZIndex = 3 end)
+		status.vis = text
 	elseif not StatusText.Enabled and status.vis then
 		for _, obj in status do
 			pcall(function() obj:Remove() end)
@@ -1696,7 +1845,11 @@ local function syncDrawings()
 	end
 
 	if not drawConn then
-		drawConn = runService.RenderStepped:Connect(redraw)
+		-- Bound after every other render step, the game's camera included, so the circle, the marker
+		-- and the lock are computed from this frame's camera instead of the previous one's.
+		local key = 'kobaltSilentAim' .. tostring(GEN)
+		runService:BindToRenderStep(key, Enum.RenderPriority.Last.Value + 10, redraw)
+		drawConn = {Disconnect = function() runService:UnbindFromRenderStep(key) end}
 	end
 end
 
@@ -1708,6 +1861,7 @@ SilentAim = vape.Categories.Combat:CreateModule({
 		kobalt.aimActive = callback and true or false
 		if not callback then
 			currentTarget, currentPoint = nil, nil
+			pcall(setTrigger, false)
 		end
 		syncDrawings()
 	end,
@@ -1718,18 +1872,18 @@ Target = SilentAim:CreateTargets({Players = true})
 Range = SilentAim:CreateSlider({
 	Name = 'Range',
 	Min = 10,
-	Max = 1000,
-	Default = 400,
+	Max = 3000,
+	Default = 800,
 	Suffix = ' studs',
-	Tooltip = 'Used only without a ranged weapon equipped. With a gun out, max distance is that weapon\'s stats.range'
+	Tooltip = 'Hard distance cap. With a gun out the cap is also the distance that gun\'s bullet can really reach'
 })
-MaxAngle = SilentAim:CreateSlider({
-	Name = 'Max Angle',
-	Min = 5,
-	Max = 360,
-	Default = 180,
-	Suffix = ' deg',
-	Tooltip = '360 takes targets in any direction; lower values only take targets near your aim'
+FovRadius = SilentAim:CreateSlider({
+	Name = 'FOV Radius',
+	Min = 10,
+	Max = FOV_MAX,
+	Default = 200,
+	Suffix = ' px',
+	Tooltip = 'Radius of the FOV circle. A target is taken when any of its body is inside the circle. At the maximum there is no circle and any direction counts'
 })
 HitChance = SilentAim:CreateSlider({
 	Name = 'Hit Chance',
@@ -1761,6 +1915,22 @@ Sticky = SilentAim:CreateSlider({
 	Suffix = 's',
 	Tooltip = 'Holds the current target this long after someone else becomes the better pick'
 })
+LeadOffset = SilentAim:CreateSlider({
+	Name = 'Lead Offset',
+	Min = 0,
+	Max = 200,
+	Default = 0,
+	Suffix = ' ms',
+	Tooltip = 'Extra lead on moving targets for network delay. Raise it a little if shots trail just behind runners'
+})
+AutoFire = SilentAim:CreateToggle({
+	Name = 'Auto Fire',
+	Function = function(callback)
+		if not callback then pcall(setTrigger, false) end
+		syncDrawings()
+	end,
+	Tooltip = 'Fires automatically while a gun is out and the locked target has a clear line'
+})
 FovCircle = SilentAim:CreateToggle({
 	Name = 'FOV Circle',
 	Default = true,
@@ -1777,13 +1947,13 @@ FollowMouse = SilentAim:CreateToggle({
 	Default = true,
 	Function = function() end,
 	Darker = true,
-	Tooltip = 'Measures the angle from the cursor instead of the screen centre. No effect while the mouse is locked'
+	Tooltip = 'Centres the FOV circle on the cursor instead of the screen centre. No effect while the mouse is locked'
 })
 StatusText = SilentAim:CreateToggle({
 	Name = 'Status Text',
 	Default = true,
 	Function = syncDrawings,
-	Tooltip = 'Shows under the circle whether the target has a clear line, and what origin shift is doing'
+	Tooltip = 'Shows VISIBLE or NO LINE under the circle for the locked target'
 })
 Marker = SilentAim:CreateToggle({
 	Name = 'Target Marker',
@@ -1819,6 +1989,7 @@ vape:Clean(function()
 	kobalt.aimSolve = nil
 	kobalt.aimActive = false
 	pendingShot = nil
+	pcall(setTrigger, false)
 	removeDrawings()
 end)
 
