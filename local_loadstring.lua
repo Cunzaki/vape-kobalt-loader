@@ -663,6 +663,7 @@ ballistics = kobalt.ballistics
 local FALLBACK_SPEED = 2222
 local SilentAim, Target, Range, MaxAngle, HitChance, Wallbang, AimPart, VisibleOnly
 local OriginShift, ShiftDistance, ShiftSteps
+local ShiftBar, ShiftBarWidth, ShiftBarHeight, ShiftTrackColor, ShiftFillColor, ShiftAccentColor, ShiftGlowColor
 local Priority, Sticky
 local FovCircle, FovColor, FollowMouse, StatusText, Marker, MarkerColor, Snapline, Debug
 
@@ -672,6 +673,7 @@ local wallbangUntil = 0
 -- Last time origin shift actually rewrote a payload. The status line reads it; without it there is
 -- no way to tell an armed shift from one that is being applied.
 local shiftAt = 0
+local lastShiftStep, lastShiftSteps = 0, 0
 local lockedTarget, lockedUntil = nil, 0
 local rollUntil, rollPass = 0, false
 -- A Default = true toggle runs its Function during creation, before the local it is being
@@ -1355,6 +1357,17 @@ local function bodyGap(ent, part)
 	return math.max(half.X, half.Z) + SHIFT_HYSTERESIS
 end
 
+-- Live preview for the shift bar (throttled; matches shiftOrigin's step loop).
+local shiftPreview = {
+	at = 0,
+	steps = 4,
+	found = 0,
+	scan = 0,
+	blocked = false,
+	fireAt = 0,
+	fireStep = 0
+}
+
 -- Steps up to 8 positions along the firing line, each judged by arcClear (up to 20 slices with up
 -- to 8 rays each). Only blocked shots pay it, but it is the most expensive thing on the shot path.
 -- ponytail: fixed-count linear scan, no pruning; upgrade path is a single raycast to the first
@@ -1373,6 +1386,7 @@ local function shiftOrigin(origin, part, frac, target, ent, stats)
 		if back > length - gap or (range and back > range) then break end
 		local candidate = target - unit * back
 		if not canSee(candidate, part, target) and pointReachable(candidate, ent, part, frac, stats) then
+			lastShiftStep, lastShiftSteps = index, ShiftSteps.Value
 			return candidate
 		end
 	end
@@ -1458,6 +1472,8 @@ local function installWeaponHooks()
 					-- from must be the real muzzle (v154), not the shifted origin — see base position hook.
 					moved = {from = claimed, to = candidate}
 					shiftAt = os.clock()
+					shiftPreview.fireAt = shiftAt
+					shiftPreview.fireStep = lastShiftStep
 				end
 			end
 		end
@@ -1540,6 +1556,7 @@ end
 local drawConn, fovCircle
 local marker = {}
 status = {}
+local shiftBar = {}
 
 local CLEAR_COLOUR = Color3.fromRGB(120, 230, 140)
 local WARN_COLOUR = Color3.fromRGB(240, 190, 90)
@@ -1572,6 +1589,7 @@ end
 -- with a clear line exists from there. pointReachable is one arc walk, cheap enough per frame.
 local aimStatus = {at = 0, clear = false, zone = nil, target = nil}
 local AIM_STATUS_INTERVAL = 0.12
+local SHIFT_PREVIEW_INTERVAL = 0.14
 
 local function updateAimStatus()
 	if not SilentAim.Enabled then
@@ -1614,6 +1632,62 @@ local function updateAimStatus()
 	aimStatus.clear = false
 end
 
+local function updateShiftBarPreview()
+	shiftPreview.blocked = false
+	if not (optionsReady and SilentAim.Enabled and OriginShift.Enabled and ShiftBar.Enabled) then
+		return
+	end
+	local pick = livePick
+	if not (pick and pick.part and pick.part.Parent and not pick.stickyOnly) then return end
+	if aimStatus.clear then return end
+
+	local now = os.clock()
+	if now - shiftAt < 0.65 then
+		shiftPreview.blocked = true
+		shiftPreview.steps = lastShiftSteps > 0 and lastShiftSteps or ShiftSteps.Value
+		shiftPreview.found = lastShiftStep > 0 and lastShiftStep or shiftPreview.found
+		shiftPreview.scan = shiftPreview.found
+		return
+	end
+
+	if now - shiftPreview.at < SHIFT_PREVIEW_INTERVAL then
+		shiftPreview.blocked = true
+		return
+	end
+	shiftPreview.at = now
+
+	local camPos, camDir = aimRay()
+	if not camPos then return end
+	local origin = shotOrigin(camPos, camDir)
+	local stats = weaponStats()
+	local target = currentPoint or pointOn(pick.entity, pick.part, pick.frac)
+	local step = ShiftDistance.Value
+	if step <= 0 then return end
+
+	local gap = math.max(bodyGap(pick.entity, pick.part), 5)
+	local length = (target - origin).Magnitude
+	local range = stats and type(stats.range) == 'number' and stats.range or nil
+	if length < gap + 1 then return end
+
+	local unit = (target - origin).Unit
+	local steps = ShiftSteps.Value
+	shiftPreview.steps = steps
+	shiftPreview.found = 0
+	shiftPreview.scan = 0
+	shiftPreview.blocked = true
+
+	for index = 1, steps do
+		shiftPreview.scan = index
+		local back = index * step
+		if back > length - gap or (range and back > range) then break end
+		local candidate = target - unit * back
+		if not canSee(candidate, pick.part, target) and pointReachable(candidate, pick.entity, pick.part, pick.frac, stats) then
+			shiftPreview.found = index
+			break
+		end
+	end
+end
+
 -- Text and colour for the status line. nil hides it.
 local function aimState()
 	if not SilentAim.Enabled then return nil end
@@ -1646,6 +1720,10 @@ local function removeDrawings()
 		pcall(function() obj:Remove() end)
 	end
 	table.clear(status)
+	for _, obj in shiftBar do
+		pcall(function() obj:Remove() end)
+	end
+	table.clear(shiftBar)
 end
 
 local function hideMarker()
@@ -1709,6 +1787,104 @@ local function drawBrackets(box, colour)
 		a.From, a.To, a.Color, a.Visible = origin, origin + across, colour, true
 		b.From, b.To, b.Color, b.Visible = origin, origin + down, colour, true
 	end
+end
+
+local function colorHSV(slider, alpha)
+	local h, s, v = slider.Hue or 0, slider.Sat or 1, slider.Value or 1
+	return Color3.fromHSV(h, s, v), alpha or 1
+end
+
+local function hideShiftBar()
+	for _, obj in shiftBar do
+		obj.Visible = false
+	end
+end
+
+local function drawShiftBar(aim, y, radius)
+	if not shiftBar.track then return y end
+	if not (SilentAim.Enabled and OriginShift.Enabled and ShiftBar.Enabled) then
+		hideShiftBar()
+		return y
+	end
+
+	pcall(updateShiftBarPreview)
+	local now = os.clock()
+	local fired = now - shiftAt < 0.65
+	local show = fired or shiftPreview.blocked
+	if not show then
+		hideShiftBar()
+		return y
+	end
+
+	local w = ShiftBarWidth.Value
+	local h = ShiftBarHeight.Value
+	local x = aim.X - w / 2
+	y += 6
+
+	local trackC = colorHSV(ShiftTrackColor, 0.92)
+	local fillC = colorHSV(ShiftFillColor, 1)
+	local accentC = colorHSV(ShiftAccentColor, 1)
+	local glowC = colorHSV(ShiftGlowColor, 0.35)
+
+	local steps = math.max(shiftPreview.steps, 1)
+	local found = shiftPreview.found
+	local scan = math.max(shiftPreview.scan, 1)
+	local pulse = 0.55 + 0.45 * math.sin(now * 10)
+
+	local frac
+	if fired then
+		local step = lastShiftStep > 0 and lastShiftStep or shiftPreview.fireStep
+		step = math.max(step, 1)
+		frac = step / steps
+		local flash = math.clamp(1 - (now - shiftAt) / 0.65, 0, 1)
+		fillC = fillC:Lerp(accentC, flash)
+		glowC = glowC:Lerp(accentC, 0.5 * flash)
+	else
+		frac = found > 0 and (found / steps) or (scan / steps) * (0.35 + 0.65 * pulse)
+	end
+	frac = math.clamp(frac, 0.04, 1)
+	local fillW = math.max(2, w * frac)
+
+	shiftBar.glow.Size = Vector2.new(w + 10, h + 8)
+	shiftBar.glow.Position = Vector2.new(x - 5, y - 4)
+	shiftBar.glow.Color = glowC
+	shiftBar.glow.Filled = true
+	shiftBar.glow.Visible = true
+
+	shiftBar.track.Size = Vector2.new(w, h)
+	shiftBar.track.Position = Vector2.new(x, y)
+	shiftBar.track.Color = trackC
+	shiftBar.track.Filled = true
+	shiftBar.track.Visible = true
+
+	shiftBar.fill.Size = Vector2.new(fillW, h - 2)
+	shiftBar.fill.Position = Vector2.new(x + 1, y + 1)
+	shiftBar.fill.Color = fillC
+	shiftBar.fill.Filled = true
+	shiftBar.fill.Visible = true
+
+	shiftBar.cap.Size = Vector2.new(2, h + 2)
+	shiftBar.cap.Position = Vector2.new(x + fillW - 1, y - 1)
+	shiftBar.cap.Color = accentC:Lerp(Color3.new(1, 1, 1), fired and 0.35 or 0.6)
+	shiftBar.cap.Filled = true
+	shiftBar.cap.Visible = true
+
+	for index = 1, shiftBar._ticks do
+		local tick = shiftBar['tick' .. index]
+		if tick then
+			local showTick = steps > 1 and index <= steps - 1
+			tick.Visible = showTick
+			if showTick then
+				local tx = x + (w * index / steps)
+				local lit = found > 0 and index <= found or (found == 0 and index <= scan)
+				tick.From = Vector2.new(tx, y - 1)
+				tick.To = Vector2.new(tx, y + h + 1)
+				tick.Color = lit and fillC:Lerp(accentC, 0.35) or trackC:Lerp(Color3.new(0, 0, 0), 0.35)
+			end
+		end
+	end
+
+	return y + h + 8
 end
 
 -- The same pick a shot would make right now, solved the same way, so the marker, snapline and
@@ -1775,8 +1951,12 @@ local function drawFrame()
 
 	-- Stacked under the circle, so both lines sit with the cone they describe rather than in a
 	-- corner you have to look away to read.
+	local stackY = aim.Y + math.max(radius, 14) + 6
+	if status.vis or shiftBar.track then
+		pcall(updateAimStatus)
+	end
 	if status.vis then
-		local y = aim.Y + math.max(radius, 14) + 6
+		local y = stackY
 		local visText, visColour = visibilityState()
 		status.vis.Visible = visText ~= nil
 		if visText then
@@ -1785,14 +1965,19 @@ local function drawFrame()
 			status.vis.Position = Vector2.new(aim.X - status.vis.TextBounds.X / 2, y)
 			y += 15
 		end
-		pcall(updateAimStatus)
 		local aimText, aimColour = aimState()
 		status.shift.Visible = aimText ~= nil
 		if aimText then
 			status.shift.Text = aimText
 			status.shift.Color = aimColour
 			status.shift.Position = Vector2.new(aim.X - status.shift.TextBounds.X / 2, y)
+			y += 15
 		end
+		stackY = y
+	end
+
+	if shiftBar.track then
+		drawShiftBar(aim, stackY, radius)
 	end
 
 	if not marker.label then return end
@@ -1855,6 +2040,7 @@ local function hideAll()
 	if fovCircle then fovCircle.Visible = false end
 	for _, obj in marker do obj.Visible = false end
 	for _, obj in status do obj.Visible = false end
+	hideShiftBar()
 end
 
 local warnedAt = 0
@@ -1871,7 +2057,8 @@ end
 
 local function syncDrawings()
 	if not optionsReady then return end
-	local want = alive() and (FovCircle.Enabled or Marker.Enabled or StatusText.Enabled)
+	local barOn = optionsReady and ShiftBar and ShiftBar.Enabled and OriginShift and OriginShift.Enabled
+	local want = alive() and (FovCircle.Enabled or Marker.Enabled or StatusText.Enabled or barOn)
 	if not want then return removeDrawings() end
 
 	if FovCircle.Enabled and not fovCircle then
@@ -1933,6 +2120,27 @@ local function syncDrawings()
 			pcall(function() obj:Remove() end)
 		end
 		table.clear(marker)
+	end
+
+	if ShiftBar and ShiftBar.Enabled and OriginShift and OriginShift.Enabled and not shiftBar.track then
+		for _, key in {'glow', 'track', 'fill', 'cap'} do
+			local sq = Drawing.new('Square')
+			sq.Filled = true
+			sq.Visible = false
+			shiftBar[key] = sq
+		end
+		shiftBar._ticks = 7
+		for index = 1, shiftBar._ticks do
+			local line = Drawing.new('Line')
+			line.Thickness = 1
+			line.Visible = false
+			shiftBar['tick' .. index] = line
+		end
+	elseif not (ShiftBar and ShiftBar.Enabled) and shiftBar.track then
+		for _, obj in shiftBar do
+			pcall(function() obj:Remove() end)
+		end
+		table.clear(shiftBar)
 	end
 
 	if not drawConn then
@@ -2016,7 +2224,7 @@ Sticky = SilentAim:CreateSlider({
 OriginShift = SilentAim:CreateToggle({
 	Name = 'Origin Shift',
 	Default = false,
-	Function = function() end,
+	Function = syncDrawings,
 	Tooltip = 'Blocked shot: claim it started just past the cover, and start the bullet walk there too so the hit claim agrees. The server may reject an origin far from where it sees you'
 })
 ShiftDistance = SilentAim:CreateSlider({
@@ -2034,6 +2242,50 @@ ShiftSteps = SilentAim:CreateSlider({
 	Max = 8,
 	Default = 4,
 	Tooltip = 'How many points along the firing line to try before giving up'
+})
+ShiftBar = SilentAim:CreateToggle({
+	Name = 'Shift Bar',
+	Default = true,
+	Function = syncDrawings,
+	Tooltip = 'Animated bar under the status text while origin shift is searching or fires'
+})
+ShiftBarWidth = SilentAim:CreateSlider({
+	Name = 'Bar Width',
+	Min = 80,
+	Max = 220,
+	Default = 148,
+	Suffix = ' px',
+	Darker = true
+})
+ShiftBarHeight = SilentAim:CreateSlider({
+	Name = 'Bar Height',
+	Min = 4,
+	Max = 14,
+	Default = 7,
+	Suffix = ' px',
+	Darker = true
+})
+ShiftTrackColor = SilentAim:CreateColorSlider({
+	Name = 'Bar Track',
+	Function = function() end,
+	Darker = true
+})
+ShiftFillColor = SilentAim:CreateColorSlider({
+	Name = 'Bar Fill',
+	Function = function() end,
+	Darker = true,
+	Tooltip = 'Search progress and armed state'
+})
+ShiftAccentColor = SilentAim:CreateColorSlider({
+	Name = 'Bar Accent',
+	Function = function() end,
+	Darker = true,
+	Tooltip = 'Cap and flash when a shot actually shifts'
+})
+ShiftGlowColor = SilentAim:CreateColorSlider({
+	Name = 'Bar Glow',
+	Function = function() end,
+	Darker = true
 })
 FovCircle = SilentAim:CreateToggle({
 	Name = 'FOV Circle',
