@@ -999,6 +999,10 @@ local function motionOf(ent)
 		local ok, floor = pcall(function() return humanoid.FloorMaterial end)
 		airborne = ok and floor == Enum.Material.Air
 	end
+	-- FloorMaterial reads Air on ladders, vehicles and some custom movement states, and projecting a fall
+	-- from there aims far below a target that is not falling. Only a real vertical speed counts as air.
+	if airborne and math.abs(velocity.Y) < 4 then airborne = false end
+	if not airborne then velocity = Vector3.new(velocity.X, 0, velocity.Z) end
 	return velocity, airborne
 end
 
@@ -1223,6 +1227,13 @@ local function solveDirection(origin, part, frac, ent, stats)
 		local predicted, raised = point, point
 		for _ = 1, 10 do
 			predicted = point + velocity * flight + accel * (0.5 * flight * flight)
+			if airborne then
+				-- A falling target lands; it does not keep falling through the ground.
+				local ray = workspace:Raycast(point, Vector3.new(0, -400, 0), shiftParams)
+				if ray and predicted.Y < ray.Position.Y + 1 then
+					predicted = Vector3.new(predicted.X, ray.Position.Y + 1, predicted.Z)
+				end
+			end
 			raised = predicted + Vector3.new(0, 0.5 * g * flight * flight, 0)
 			local distance = (raised - origin).Magnitude
 			local ok, time = pcall(ballistics.timeFor, v0, drag, distance)
