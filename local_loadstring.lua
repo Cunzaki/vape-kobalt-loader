@@ -1378,8 +1378,18 @@ local shiftPreview = {
 	steps = 4,
 	found = 0,
 	tested = 0,
-	blocked = false
+	blocked = false,
+	reason = nil
 }
+
+-- Why the last search gave up, for the status line. 'ok' and 'clear' need no note.
+local SHIFT_REASON = {
+	range = 'NO LINE  out of range',
+	noRoom = 'NO LINE  no room past wall',
+	blocked = 'NO LINE  no clear origin'
+}
+-- How far past the wall the earliest candidate sits when the step would land inside the wall.
+local SHIFT_EDGE = 0.75
 
 -- Candidates start Shift Distance past the wall on the solved arc and step Shift Distance further
 -- toward the target, so the first try is the nearest origin to the shooter. A candidate must see the
@@ -1390,30 +1400,36 @@ local shiftPreview = {
 -- hook, so it stays bounded by the setting.
 local function shiftOrigin(origin, part, frac, target, ent, stats)
 	local step = ShiftDistance.Value
-	if step <= 0 then return nil, nil, 0 end
+	if step <= 0 then return nil, nil, 0, 'off' end
 	local tests = ignoreList(part)
 	shiftParams.FilterDescendantsInstances = tests
 	local dir, lead = solveDirection(origin, part, frac, ent, stats)
-	if not dir then return nil, nil, 0 end
+	if not dir then return nil, nil, 0, 'off' end
 	local wall = arcStop(origin, dir, stats, (lead - origin).Magnitude)
-	if typeof(wall) ~= 'Vector3' then return nil, nil, 0 end
+	if wall == false then return nil, nil, 0, 'range' end
+	if typeof(wall) ~= 'Vector3' then return nil, nil, 0, 'clear' end
 	local line = target - origin
 	local length = line.Magnitude
-	if length < 1 then return nil, nil, 0 end
+	if length < 1 then return nil, nil, 0, 'off' end
 	local unit = line / length
 	local gap = math.max(bodyGap(ent, part), 5)
 	local wallDist = math.max((wall - origin):Dot(unit), 0)
+	-- Candidates must sit between the wall and the target's body. When the target is closer behind the
+	-- wall than one step, the first try falls just past the wall instead of finding no room at all.
+	local first = wallDist + SHIFT_EDGE
+	local last = length - gap
+	if last <= first then return nil, nil, 0, 'noRoom' end
 	local tested = 0
 	for index = 1, ShiftSteps.Value do
-		local dist = wallDist + index * step
-		if dist > length - gap then break end
+		local dist = math.clamp(wallDist + index * step, first, last)
 		tested = index
 		local candidate = origin + unit * dist
 		if segmentClear(candidate, target, tests) and pointReachable(candidate, ent, part, frac, stats) then
-			return candidate, index, index
+			return candidate, index, index, 'ok'
 		end
+		if dist >= last then break end
 	end
-	return nil, nil, tested
+	return nil, nil, tested, 'blocked'
 end
 
 local function installWeaponHooks()
@@ -1496,6 +1512,7 @@ local function installWeaponHooks()
 					moved = {from = claimed, to = candidate}
 					shiftAt = os.clock()
 					shiftPreview.found, shiftPreview.tested, shiftPreview.steps = index, index, ShiftSteps.Value
+					shiftPreview.reason = 'ok'
 				end
 			end
 		end
@@ -1681,10 +1698,11 @@ local function updateShiftBarPreview()
 	if not camPos then return end
 	local origin = shotOrigin(camPos, camDir)
 	local target = currentPoint or pointOn(pick.entity, pick.part, pick.frac)
-	local _, index, tested = shiftOrigin(origin, pick.part, pick.frac, target, pick.entity, weaponStats())
+	local _, index, tested, reason = shiftOrigin(origin, pick.part, pick.frac, target, pick.entity, weaponStats())
 	shiftPreview.steps = ShiftSteps.Value
 	shiftPreview.found = index or 0
 	shiftPreview.tested = tested or 0
+	shiftPreview.reason = reason
 end
 
 -- Text and colour for the status line. nil hides it.
@@ -1696,7 +1714,9 @@ local function aimState()
 	if OriginShift.Enabled then
 		-- Says whether the last blocked shot actually moved, not just that the option is on.
 		if os.clock() - shiftAt < 0.6 then return 'NO LINE  shifted', WARN_COLOUR end
-		if shiftPreview.tested > 0 and shiftPreview.found == 0 then return 'NO LINE  no clear origin', BLOCKED_COLOUR end
+		if shiftPreview.blocked and SHIFT_REASON[shiftPreview.reason] then
+			return SHIFT_REASON[shiftPreview.reason], BLOCKED_COLOUR
+		end
 		return 'NO LINE  shift armed', WARN_COLOUR
 	end
 	if wallbangActive then return 'NO LINE  wallbang', WARN_COLOUR end
