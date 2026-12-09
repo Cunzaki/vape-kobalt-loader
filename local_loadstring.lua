@@ -731,6 +731,16 @@ local function weaponStats()
 	return ok and type(stats) == 'table' and stats or nil
 end
 
+-- fireOne caps the walk at stats.range (WeaponStats / fireOne:1535). Match that so targets past it
+-- are never taken while a gun is out.
+local function aimRange()
+	local stats = weaponStats()
+	if stats and type(stats.range) == 'number' and stats.range > 0 then
+		return stats.range
+	end
+	return Range.Value
+end
+
 local shiftParams = RaycastParams.new()
 shiftParams.FilterType = Enum.RaycastFilterType.Exclude
 
@@ -948,15 +958,10 @@ end
 -- something actually depends on it.
 local function candidates(origin, aimDir)
 	local limit = math.rad(MaxAngle.Value / 2)
-	local range = Range.Value
+	local range = aimRange()
 	local needVision = VisibleOnly.Enabled and not Wallbang.Enabled
 	local found = {}
 	local stats = weaponStats()
-	-- The bullet despawns at the weapon's own range, so nothing past it is a target however far the
-	-- Range slider reaches.
-	if stats and type(stats.range) == 'number' and stats.range > 0 then
-		range = math.min(range, stats.range)
-	end
 	if AimPart.Value ~= 'Auto' then stats = nil end
 
 	for _, ent in entitylib.List do
@@ -2169,7 +2174,8 @@ Range = SilentAim:CreateSlider({
 	Min = 10,
 	Max = 1000,
 	Default = 400,
-	Suffix = ' studs'
+	Suffix = ' studs',
+	Tooltip = 'Used only without a ranged weapon equipped. With a gun out, max distance is that weapon\'s stats.range'
 })
 MaxAngle = SilentAim:CreateSlider({
 	Name = 'Max Angle',
