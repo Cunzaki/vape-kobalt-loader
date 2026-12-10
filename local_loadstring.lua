@@ -532,6 +532,41 @@ do
 	local askedAt, askedPos, inFlight = 0, nil, false
 	-- `StreamingTargetRadius` is a newer property and is not readable on every client build.
 	local radius = nil
+	-- Regions the server has finished sending, as {pos = Vector3, at = os.clock()}. This is the
+	-- evidence that matters for an empty area: a successful RequestStreamAroundAsync means the
+	-- server sent everything it has around that point, so if nothing is there then nothing is there.
+	-- Without it, an enemy standing in an open field past the streamed radius reads as "unknown"
+	-- forever, because the query legitimately finds no parts.
+	local regions = {}
+
+	local function streamRadius()
+		if radius == nil then
+			local ok, value = pcall(function() return workspace.StreamingTargetRadius end)
+			radius = (ok and tonumber(value)) or 1024
+		end
+		return radius
+	end
+
+	-- True when a finished request covers `world`. Half a radius is the boundary: the region the
+	-- server sends is centred on the point asked for, so its inner half is unambiguously covered.
+	-- ponytail: 60 s expiry, because the engine may stream the region back out once the player
+	-- leaves. Ceiling: a stale entry can claim coverage that has since gone; the part query in
+	-- SilentAim still runs first and overrides a positive answer. Upgrade path is to tie expiry to
+	-- the engine's own stream-out, which is not exposed.
+	function kobalt.streamedAt(world)
+		if not workspace.StreamingEnabled then return true end
+		local now = os.clock()
+		local reach = streamRadius() * 0.5
+		for index = #regions, 1, -1 do
+			local region = regions[index]
+			if now - region.at > 60 then
+				table.remove(regions, index)
+			elseif (region.pos - world).Magnitude <= reach then
+				return true
+			end
+		end
+		return false
+	end
 
 	-- Returns true only when a request actually went out. Inside the engine's own streaming radius
 	-- there is nothing to ask for, so this returns false rather than reporting work.
@@ -542,15 +577,11 @@ do
 	function kobalt.streamAt(world)
 		if typeof(world) ~= 'Vector3' then return false end
 		if not workspace.StreamingEnabled then return false end
-		if radius == nil then
-			local ok, value = pcall(function() return workspace.StreamingTargetRadius end)
-			radius = (ok and tonumber(value)) or 1024
-		end
 		-- Streaming follows the character, so distance is measured from it, not the camera.
 		local char = lplr.Character
 		local root = char and char:FindFirstChild('HumanoidRootPart')
 		local anchor = root and root.Position
-		if anchor and (world - anchor).Magnitude <= radius then
+		if anchor and (world - anchor).Magnitude <= streamRadius() then
 			return false
 		end
 		local now = os.clock()
@@ -562,8 +593,13 @@ do
 		-- RequestStreamAroundAsync yields until the region lands (up to the timeout), so it must not
 		-- run on the caller's thread.
 		task.spawn(function()
-			pcall(request, lplr, world, 4)
+			-- A clean return means the region arrived: the call yields until it has. That, not the
+			-- absence of parts, is what makes an empty area readable.
+			local ok = pcall(request, lplr, world, 4)
 			inFlight = false
+			if not ok then return end
+			if #regions > 32 then table.remove(regions, 1) end
+			regions[#regions + 1] = {pos = world, at = os.clock()}
 		end)
 		return true
 	end
@@ -906,9 +942,21 @@ local function geometryLoadedAt(world)
 	local key = math.floor(world.X / 64) .. ':' .. math.floor(world.Y / 64) .. ':' .. math.floor(world.Z / 64)
 	local now = os.clock()
 	if geoCached ~= nil and geoCacheKey == key and now - geoCachedAt < 0.1 then return geoCached end
+	-- Real parts win over everything: if something is here, the geometry is unquestionably loaded.
 	-- A failed query is not evidence of geometry; treat it as unloaded so nothing is claimed on it.
-	geoCached, geoCacheKey, geoCachedAt = worldGeometryAt(world), key, now
-	return geoCached
+	local found = worldGeometryAt(world)
+	if found then
+		geoCached, geoCacheKey, geoCachedAt = true, key, now
+		return true
+	end
+	-- Nothing here. That is either real emptiness or a region the client never received, and only
+	-- the request ledger can tell them apart: a region the server finished sending is evidence that
+	-- nothing is here. Without this, an enemy standing in an open field past the streamed radius
+	-- would read as "unknown" forever and every long shot over open ground would be refused.
+	-- Checked after the query on purpose -- a stale entry must not be able to skip the parts test.
+	local covered = kobalt.streamedAt and kobalt.streamedAt(world)
+	geoCached, geoCacheKey, geoCachedAt = covered, key, now
+	return covered
 end
 
 -- Asking for the region is base.lua's job: it owns the one throttle, and Map Stream asks through the
@@ -3766,7 +3814,17 @@ local function sync()
 		return
 	end
 	local folder = map()
-	if not folder then return end
+	if not folder then
+		-- Toggled on before the map streamed in. Wait for it rather than silently doing nothing.
+		task.spawn(function()
+			for _ = 1, 30 do
+				task.wait(1)
+				if not (optionsReady and FullDetail.Enabled) then return end
+				if map() then sync() return end
+			end
+		end)
+		return
+	end
 	pinAll(folder)
 	applyConn = folder.DescendantAdded:Connect(function(inst)
 		if inst:IsA('MeshPart') or inst:IsA('Model') then pin(inst) end
@@ -3775,7 +3833,7 @@ end
 
 -- ── Module ───────────────────────────────────────────────────────────────────
 
-	MapStream = vape.Categories.Render:CreateModule({
+MapStream = vape.Categories.Render:CreateModule({
 	Name = 'Map Stream',
 	Function = function(callback)
 		if not callback then
