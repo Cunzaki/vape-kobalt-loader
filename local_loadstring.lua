@@ -515,6 +515,60 @@ do
 	end
 end
 
+-- ── Streamed geometry ───────────────────────────────────────────────────────
+-- KOBALT's map is 7164 studs across (`MapData.KOBALT.Size`) and the place has `StreamingEnabled`.
+-- A part this client was never sent does not exist here: it is not drawn, and a raycast toward it
+-- reports nothing in the way. That single fact is the whole far-range problem, in both directions --
+-- walls that are not there to be seen, and "clear" lines that pass straight through cover the
+-- server can see.
+--
+-- `StreamingTargetRadius` is server-owned; a client cannot raise it, and writing it locally would be
+-- overwritten by the next replication. What a client *can* do is ask:
+-- `Player:RequestStreamAroundAsync(position, timeout)` makes the server send the region around a
+-- point. That is the same call `BootCoverScript` preloads the lobby with (:927, :1008), so it is the
+-- game's own mechanism, not a workaround. One throttle lives here because SilentAim and Map Stream
+-- both ask, and two throttles would just halve each other's budget.
+do
+	local askedAt, askedPos, inFlight = 0, nil, false
+	-- `StreamingTargetRadius` is a newer property and is not readable on every client build.
+	local radius = nil
+
+	-- Returns true only when a request actually went out. Inside the engine's own streaming radius
+	-- there is nothing to ask for, so this returns false rather than reporting work.
+	--
+	-- ponytail: one request at a time, one per second, deduped within 256 studs. Ceiling: a long
+	-- sweep (sprinting while turning) can outrun it, so the far edge of the view may still pop in.
+	-- Upgrade path is a small distance-ordered queue fed from the aim ray, not a wider throttle.
+	function kobalt.streamAt(world)
+		if typeof(world) ~= 'Vector3' then return false end
+		if not workspace.StreamingEnabled then return false end
+		if radius == nil then
+			local ok, value = pcall(function() return workspace.StreamingTargetRadius end)
+			radius = (ok and tonumber(value)) or 1024
+		end
+		-- Streaming follows the character, so distance is measured from it, not the camera.
+		local char = lplr.Character
+		local root = char and char:FindFirstChild('HumanoidRootPart')
+		local anchor = root and root.Position
+		if anchor and (world - anchor).Magnitude <= radius then
+			return false
+		end
+		local now = os.clock()
+		if inFlight and now - askedAt < 8 then return false end
+		if askedPos and now - askedAt < 1 and (world - askedPos).Magnitude < 256 then return false end
+		local request = lplr.RequestStreamAroundAsync
+		if not request then return false end
+		askedAt, askedPos, inFlight = now, world, true
+		-- RequestStreamAroundAsync yields until the region lands (up to the timeout), so it must not
+		-- run on the caller's thread.
+		task.spawn(function()
+			pcall(request, lplr, world, 4)
+			inFlight = false
+		end)
+		return true
+	end
+end
+
 local vapeEvents = setmetatable({}, {
 	__index = function(self, index)
 		self[index] = Instance.new('BindableEvent')
@@ -764,6 +818,105 @@ local function segmentBlocker(from, to, ignore, solid)
 	return {Position = from}
 end
 
+-- ── Streamed geometry ───────────────────────────────────────────────────────
+-- KOBALT's map is 7 km across and the place streams it. A part the client has not been handed is
+-- not in workspace: it is not drawn, and a raycast towards it finds nothing. So a clear line past
+-- the streamed radius proves only that nothing *local* was in the way, which is why the status used
+-- to say VISIBLE on a shot that then hit a wall the server could see. Nothing client-side changes
+-- the place's streaming radius, but the engine will hand over a region you ask for, and
+-- RequestStreamAroundAsync is that ask (the same call BootCoverScript preloads the lobby with).
+--
+-- Trust therefore has two sources: inside the engine's own streaming target radius, or real parts
+-- present at the point being judged. The second half is deliberately evidence and not memory -- if
+-- the engine streams the region back out, the evidence goes away with it.
+local geoParams = OverlapParams.new()
+geoParams.FilterType = Enum.RaycastFilterType.Exclude
+local geoIgnore, geoIgnoreFor = nil, nil
+
+-- A body part, ghost part included, belongs to whatever humanoid model owns it. Same walk the game's
+-- own Hitbox.characterOf does, kept local because that one is not exported.
+local function characterOfPart(part)
+	local parent = part.Parent
+	for _ = 1, 6 do
+		if not parent or parent == workspace then return nil end
+		if parent:IsA('Model') and parent:FindFirstChildOfClass('Humanoid') then return parent end
+		parent = parent.Parent
+	end
+	return nil
+end
+
+-- Terrain is excluded on purpose: it is one huge part covering the whole map, so its presence says
+-- nothing about whether the buildings standing on it were streamed in.
+local function geoFilter()
+	local char = lplr.Character
+	if geoIgnore and geoIgnoreFor == char then return geoIgnore end
+	local list = {}
+	for _, inst in {workspace.CurrentCamera, workspace:FindFirstChild('Loot'), workspace:FindFirstChild('Projectiles'), workspace:FindFirstChildOfClass('Terrain')} do
+		if inst then list[#list + 1] = inst end
+	end
+	if char then list[#list + 1] = char end
+	geoIgnore, geoIgnoreFor = list, char
+	return list
+end
+
+-- Memoised for a frame-ish per query point: aimPart asks once per body-zone candidate, and the
+-- overlap query is the expensive half of this file.
+local geoCached, geoCacheKey, geoCachedAt = nil, nil, 0
+
+-- True parts of the world at `world`, with anything that belongs to a body filtered out -- an
+-- enemy's own head sitting at the query point is not evidence that the building behind them was
+-- streamed in.
+local function worldGeometryAt(world)
+	geoParams.FilterDescendantsInstances = geoFilter()
+	local ok, parts = pcall(workspace.GetPartBoundsInRadius, workspace, world, 40, geoParams)
+	if not ok then return false end
+	for _, part in parts do
+		if not characterOfPart(part) then return true end
+	end
+	return false
+end
+
+-- `StreamingTargetRadius` is a newer property and is not readable on every client build, so it is
+-- probed once and cached rather than indexed per query.
+local streamRadius = nil
+local function targetRadius()
+	if streamRadius == nil then
+		local ok, value = pcall(function() return workspace.StreamingTargetRadius end)
+		streamRadius = (ok and tonumber(value)) or 1024
+	end
+	return streamRadius
+end
+
+-- Streaming follows the character, not the camera, so that is the anchor: a Scriptable camera
+-- looking further than the character can see is exactly the case that used to read as clear.
+local function streamAnchor()
+	local char = lplr.Character
+	local root = char and char:FindFirstChild('HumanoidRootPart')
+	if root then return root.Position end
+	local camera = workspace.CurrentCamera
+	return camera and camera.CFrame.Position
+end
+
+local function geometryLoadedAt(world)
+	if not workspace.StreamingEnabled then return true end
+	local anchor = streamAnchor()
+	if not anchor then return true end
+	-- The engine streams this radius around the character by itself, so anything inside it got sent.
+	if (world - anchor).Magnitude <= targetRadius() then return true end
+	local key = math.floor(world.X / 64) .. ':' .. math.floor(world.Y / 64) .. ':' .. math.floor(world.Z / 64)
+	local now = os.clock()
+	if geoCached ~= nil and geoCacheKey == key and now - geoCachedAt < 0.1 then return geoCached end
+	-- A failed query is not evidence of geometry; treat it as unloaded so nothing is claimed on it.
+	geoCached, geoCacheKey, geoCachedAt = worldGeometryAt(world), key, now
+	return geoCached
+end
+
+-- Asking for the region is base.lua's job: it owns the one throttle, and Map Stream asks through the
+-- same door. SilentAim stays useful without Map Stream because this fires on its own.
+local function requestRegion(world)
+	if kobalt.streamAt then kobalt.streamAt(world) end
+end
+
 local function segmentClear(from, to, ignore, solid)
 	return segmentBlocker(from, to, ignore, solid) == nil
 end
@@ -812,9 +965,15 @@ local function ignoreList(part)
 	return list
 end
 
--- `point` is where on the part to look; the part's own position when omitted.
-local function canSee(origin, part, point)
-	return segmentClear(origin, point or part.Position, ignoreList(part))
+-- 'clear' | 'blocked' | 'unverified'. Unverified is not a soft clear: a shot through geometry this
+-- client was never sent is a shot into a wall the server can see. Blocked and unverified are
+-- therefore refused by the same callers, and differ only in what the status line can say.
+local function lineState(origin, part, point)
+	local target = point or part.Position
+	if not segmentClear(origin, target, ignoreList(part)) then return 'blocked' end
+	if geometryLoadedAt(target) then return 'clear' end
+	requestRegion(target)
+	return 'unverified'
 end
 
 -- ── Hitbox Expander ──────────────────────────────────────────────────────────
@@ -899,32 +1058,39 @@ local function zoneOptions(ent, stats)
 	return list
 end
 
+-- Keyed by entity AND origin. The origin is the whole basis of the verdict: a third-person muzzle
+-- swings studs per frame, and a 'clear' measured from where the bullet left a tenth of a second ago
+-- can be a wall from where it leaves now. Re-testing per zone is what the 0.1 s window is for.
 local aimCache = setmetatable({}, {__mode = 'k'})
 
--- Returns part, frac, clear. `clear` is nil when nothing was tested (fixed modes).
+-- Returns part, frac, state. `state` is lineState's verdict for the chosen point, or nil when
+-- nothing was tested (fixed modes). A zone is only preferred when its line is verified clear; the
+-- best remaining one is still returned, reporting what it is, so Visible Only can refuse it.
 local function aimPart(ent, origin, stats)
 	if AimPart.Value ~= 'Auto' then return fixedPart(ent), 0, nil end
 
 	local now = os.clock()
 	local cached = aimCache[ent]
-	if cached and now - cached.at < 0.1 and cached.part.Parent and cached.part:IsDescendantOf(ent.Character) then
-		return cached.part, cached.frac, cached.clear
+	if cached and now - cached.at < 0.1 and cached.part.Parent and cached.part:IsDescendantOf(ent.Character)
+		and (cached.origin - origin).Magnitude < 8 then
+		return cached.part, cached.frac, cached.state
 	end
 
 	local options = zoneOptions(ent, stats)
-	local choice
+	local choice, state
+	local rank = {blocked = 0, unverified = 1, clear = 2}
 	for _, option in options do
-		if canSee(origin, option.part, pointOn(ent, option.part, option.frac)) then
-			choice = option
-			break
+		local verdict = lineState(origin, option.part, pointOn(ent, option.part, option.frac))
+		if not choice or rank[verdict] > (rank[state] or -1) then
+			choice, state = option, verdict
 		end
+		if verdict == 'clear' then break end
 	end
-	local clear = choice ~= nil
 	choice = choice or options[1]
 	if not choice then return fixedPart(ent), 0, nil end
 
-	aimCache[ent] = {at = now, part = choice.part, frac = choice.frac, clear = clear}
-	return choice.part, choice.frac, clear
+	aimCache[ent] = {at = now, origin = origin, part = choice.part, frac = choice.frac, state = state}
+	return choice.part, choice.frac, state
 end
 
 local function eligible(ent)
@@ -971,21 +1137,23 @@ local function candidates(origin, camera, aim)
 		local score = screenDistance(camera, aim, bodyPoints(ent))
 		if not unlimited and not (score and score <= radius) then continue end
 
-		local part, frac, clear = aimPart(ent, origin, stats)
+		local part, frac, state = aimPart(ent, origin, stats)
 		if not part then continue end
 		local point = pointOn(ent, part, frac)
 		local dist = (point - origin).Magnitude
 		if dist < 0.5 or dist > range then continue end
-		if needVision then
-			if clear == nil then clear = canSee(origin, part, point) end
-			if not clear then continue end
-		end
+		if not state then state = lineState(origin, part, point) end
+		if needVision and state ~= 'clear' then continue end
 
 		found[#found + 1] = {
 			entity = ent,
 			part = part,
 			frac = frac,
 			dist = dist,
+			-- 'clear' means the line can be proven. 'unverified' means the geometry it has to pass
+			-- through was never streamed here, so the shot is refused while the marker still names
+			-- the target -- which is the whole point of reporting NO DATA instead of VISIBLE.
+			state = state,
 			-- Behind the camera only happens with no circle; those rank after everything on screen.
 			score = score or (1e6 + dist),
 			health = (ent.Humanoid and ent.Humanoid.Health) or math.huge
@@ -1008,7 +1176,7 @@ end
 local function entityPick(ent, origin, camera, aim)
 	if not eligible(ent) then return nil end
 	local stats = AimPart.Value == 'Auto' and weaponStats() or nil
-	local part, frac = aimPart(ent, origin, stats)
+	local part, frac, state = aimPart(ent, origin, stats)
 	if not (part and part.Parent) then return nil end
 	local point = pointOn(ent, part, frac)
 	local dist = (point - origin).Magnitude
@@ -1017,6 +1185,7 @@ local function entityPick(ent, origin, camera, aim)
 		entity = ent,
 		part = part,
 		frac = frac,
+		state = state,
 		dist = dist,
 		score = screenDistance(camera, aim, bodyPoints(ent, point)) or (1e6 + dist),
 		health = (ent.Humanoid and ent.Humanoid.Health) or math.huge
@@ -1236,6 +1405,18 @@ local function aimSolve(camDir)
 	end
 	if not pick then return nil end
 
+	-- Re-tested from the origin the bullet will actually leave, not the one the marker was solved
+	-- from. Two different refusals:
+	--   * unverified -- the geometry this line crosses was never streamed here, so nothing on this
+	--     client can say whether the shot is clear. Always refused: redirecting onto a target behind
+	--     cover the client cannot see is the exact "said VISIBLE, hit a wall" report. The region has
+	--     been requested by then, so a moment later the same target becomes judgeable.
+	--   * blocked -- known cover in the way. That is a fact rather than a blind spot, so it stays the
+	--     user's choice through Visible Only, as before.
+	local state = lineState(origin, pick.part, pointOn(pick.entity, pick.part, pick.frac))
+	if state == 'unverified' then return nil end
+	if state == 'blocked' and VisibleOnly.Enabled then return nil end
+
 	local stats = weaponStats()
 	local dir, point = solveDirection(origin, pick.part, pick.frac, pick.entity, stats)
 	if not dir then return nil end
@@ -1446,7 +1627,9 @@ local WARN_COLOUR = Color3.fromRGB(240, 190, 90)
 local BLOCKED_COLOUR = Color3.fromRGB(235, 110, 110)
 local IDLE_COLOUR = Color3.fromRGB(150, 160, 175)
 
--- Whether the locked target can actually be shot from where the bullet will leave. Worth saying
+-- Whether the locked target can actually be shot from where the bullet will leave. Three answers,
+-- because a far target's cover is often beyond the streamed radius: at that point "VISIBLE" was a
+-- claim this client could not support, and the shot went into a wall the server could see.
 local function visibilityState()
 	if not SilentAim.Enabled then return nil end
 	-- This frame's pick, already solved from this frame's camera and shot origin.
@@ -1454,9 +1637,9 @@ local function visibilityState()
 	if not (pick and pick.origin and pick.part and pick.part.Parent) then return nil end
 	local ent = pick.entity
 	if not (ent.Character and ent.Character.Parent) then return nil end
-	if canSee(pick.origin, pick.part, pointOn(ent, pick.part, pick.frac)) then
-		return 'VISIBLE', CLEAR_COLOUR
-	end
+	local state = lineState(pick.origin, pick.part, pointOn(ent, pick.part, pick.frac))
+	if state == 'clear' then return 'VISIBLE', CLEAR_COLOUR end
+	if state == 'unverified' then return 'NO DATA', WARN_COLOUR end
 	return 'NO LINE', BLOCKED_COLOUR
 end
 
@@ -1732,7 +1915,9 @@ local function autoFireTarget()
 	end
 	local pick = livePick
 	if not (pick and not pick.stickyOnly and pick.origin and pick.part.Parent and eligible(pick.entity)) then return nil end
-	if not canSee(pick.origin, pick.part, pointOn(pick.entity, pick.part, pick.frac)) then return nil end
+	-- Auto Fire is unattended, so it only pulls the trigger on a line this client can actually
+	-- prove is clear. An unverified line is a shot into possible cover.
+	if lineState(pick.origin, pick.part, pointOn(pick.entity, pick.part, pick.frac)) ~= 'clear' then return nil end
 	return stats
 end
 
@@ -1953,7 +2138,7 @@ StatusText = SilentAim:CreateToggle({
 	Name = 'Status Text',
 	Default = true,
 	Function = syncDrawings,
-	Tooltip = 'Shows VISIBLE or NO LINE under the circle for the locked target'
+	Tooltip = 'Shows VISIBLE, NO LINE, or NO DATA (far geometry not streamed yet) under the circle for the locked target'
 })
 Marker = SilentAim:CreateToggle({
 	Name = 'Target Marker',
@@ -3445,6 +3630,206 @@ vape:Clean(restoreAll)
 -- Options built while the module was already on (profile load) need one pass now that the
 -- groups exist.
 apply()
+end)()
+-- ===== Render/MapStream.lua =====
+;(function()
+
+--[[
+	Map Stream.
+
+	Two different reasons the map disappears past a few hundred studs, with two different fixes.
+
+	1. STREAMING. The place has `StreamingEnabled` and the map is 7164 studs across
+	   (`MapData.KOBALT.Size`), so the client is only ever sent the chunk it is standing in. A wall
+	   that was never sent is not culled -- it does not exist here, which is why it cannot be seen
+	   from far away AND why a line of sight measured from here came back clear. `StreamingTargetRadius`
+	   is server-owned and a client cannot raise it, so the only lever is to ask:
+	   `Player:RequestStreamAroundAsync` makes the server send a region. That is the call
+	   `BootCoverScript` preloads the lobby with, and the throttle it shares with SilentAim lives in
+	   `base.lua` (`kobalt.streamAt`).
+
+	2. LEVEL OF DETAIL. Separately from streaming, the engine swaps a mesh to a cheaper version with
+	   distance and stops drawing small parts entirely. `MeshPart.RenderFidelity = Precise` pins full
+	   detail at every distance and `Model.LevelOfDetail = Disabled` opts out of mesh LOD streaming.
+	   Both are local render settings: they change nothing that is replicated or validated.
+
+	Honest ceilings, because both halves have one:
+	  * Requesting a region is asynchronous and yields for up to the timeout, and the engine streams a
+	    region back out once you leave it. There is no client-side way to hold the whole 7 km map, so
+	    Preload Distance buys a deeper horizon, not an infinite one.
+	  * `Precise` costs frame time in proportion to how much of the map is in view. On a map this size
+	    that is the expensive half of this module; it is off by default for that reason.
+]]
+
+-- Resolved late: `workspace.Map` does not exist until the map streams in, which is after this file
+-- runs. Cached for a second so a per-part pin loop does not re-walk workspace each time.
+local folderCache, folderAt = nil, 0
+local function map()
+	local now = os.clock()
+	if folderCache and folderCache.Parent and now - folderAt < 1 then return folderCache end
+	folderAt = now
+	folderCache = workspace:FindFirstChild('Map')
+	return folderCache
+end
+
+local MapStream, Preload, PreloadDistance, FullDetail
+local status = ''
+local loaded = 0
+-- A Default = true toggle runs its Function before the option table exists; nothing may read one
+-- until the module is fully built and the last line of this file flips this.
+local optionsReady = false
+
+-- ── Region preload ───────────────────────────────────────────────────────────
+-- The point to ask for is on the ground at the far end of the view, not in the sky: streaming is
+-- centred on the requested position, so asking at the horizon covers the walls the player is about
+-- to see rather than the air above them.
+local function horizonPoint()
+	local camera = workspace.CurrentCamera
+	local char = lplr.Character
+	local root = char and char:FindFirstChild('HumanoidRootPart')
+	local origin = (root and root.Position) or (camera and camera.CFrame.Position)
+	if not origin then return nil end
+	local look = camera and camera.CFrame.LookVector or Vector3.new(0, 0, -1)
+	local flat = Vector3.new(look.X, 0, look.Z)
+	if flat.Magnitude < 1e-4 then return origin end
+	return origin + flat.Unit * PreloadDistance.Value
+end
+
+-- One request per pass; base.lua's throttle decides whether it actually goes out, so a pass that
+-- fires every frame still sends at most one region per second.
+local function requestPass()
+	local point = horizonPoint()
+	if not point then return end
+	if kobalt.streamAt(point) then
+		loaded += 1
+	end
+end
+
+-- ── Render fidelity ──────────────────────────────────────────────────────────
+-- Pinned on the map only. Characters are excluded deliberately: an inflated hitbox part is a
+-- client-side edit that SilentAim measures around, and changing how a body renders has no upside.
+local originals = setmetatable({}, {__mode = 'k'})
+
+local function pin(inst)
+	if originals[inst] then return end
+	local saved = {}
+	if inst:IsA('MeshPart') then
+		local ok, value = pcall(function() return inst.RenderFidelity end)
+		if ok and value ~= Enum.RenderFidelity.Precise then
+			saved.RenderFidelity = value
+			pcall(function() inst.RenderFidelity = Enum.RenderFidelity.Precise end)
+		end
+	end
+	if inst:IsA('Model') then
+		-- LevelOfDetail is newer than some engine builds, so both the property and the enum are
+		-- probed rather than assumed; a build without them just skips this half.
+		local ok, disabled = pcall(function() return Enum.ModelLevelOfDetail.Disabled end)
+		if ok and disabled then
+			local okProp, value = pcall(function() return inst.LevelOfDetail end)
+			if okProp and value ~= nil and value ~= disabled then
+				saved.LevelOfDetail = value
+				pcall(function() inst.LevelOfDetail = disabled end)
+			end
+		end
+	end
+	if next(saved) then originals[inst] = saved end
+end
+
+local function unpinAll()
+	for inst, saved in originals do
+		if inst.Parent then
+			pcall(function() inst.RenderFidelity = saved.RenderFidelity end)
+			pcall(function() inst.LevelOfDetail = saved.LevelOfDetail end)
+		end
+	end
+	table.clear(originals)
+end
+
+-- The map streams in while this is on, so anything added after the first pass needs pinning too.
+local function pinAll(folder)
+	pin(folder)
+	for _, inst in folder:GetDescendants() do
+		if inst:IsA('MeshPart') or inst:IsA('Model') then
+			pin(inst)
+		end
+	end
+end
+
+local applyConn
+local function sync()
+	if applyConn then
+		applyConn:Disconnect()
+		applyConn = nil
+	end
+	if not (optionsReady and FullDetail.Enabled) then
+		unpinAll()
+		return
+	end
+	local folder = map()
+	if not folder then return end
+	pinAll(folder)
+	applyConn = folder.DescendantAdded:Connect(function(inst)
+		if inst:IsA('MeshPart') or inst:IsA('Model') then pin(inst) end
+	end)
+end
+
+-- ── Module ───────────────────────────────────────────────────────────────────
+
+	MapStream = vape.Categories.Render:CreateModule({
+	Name = 'Map Stream',
+	Function = function(callback)
+		if not callback then
+			status = ''
+			return
+		end
+		if not workspace.StreamingEnabled then
+			status = 'NOSTREAM'
+			if optionsReady and FullDetail.Enabled then sync() end
+			return
+		end
+		loaded = 0
+		repeat
+			if optionsReady and Preload.Enabled then requestPass() end
+			task.wait(0.25)
+		until not MapStream.Enabled or not alive()
+		status = ''
+	end,
+	ExtraText = function()
+		if status ~= '' then return status end
+		if loaded > 0 then return ('%d regions'):format(loaded) end
+		return nil
+	end,
+	Tooltip = 'Asks the server for the map past the streaming radius, and optionally pins full mesh detail. Cannot raise StreamingTargetRadius - that is server-owned'
+})
+Preload = MapStream:CreateToggle({
+	Name = 'Preload Horizon',
+	Default = true,
+	Function = function() end,
+	Tooltip = 'Requests the region at the end of your view so far walls are actually there to render'
+})
+PreloadDistance = MapStream:CreateSlider({
+	Name = 'Preload Distance',
+	Min = 500,
+	Max = 4000,
+	Default = 1500,
+	Suffix = ' studs',
+	Tooltip = 'How far ahead to ask for. Each region the server sends covers its own radius around the point asked for'
+})
+FullDetail = MapStream:CreateToggle({
+	Name = 'Full Detail',
+	Function = function() sync() end,
+	Tooltip = 'Pins Precise render fidelity on map meshes so they keep their full model at any distance. Costs frame time on a map this size'
+})
+vape:Clean(function()
+	if applyConn then
+		applyConn:Disconnect()
+		applyConn = nil
+	end
+	unpinAll()
+end)
+
+optionsReady = true
+status = ''
 end)()
 -- ===== Blatant/MovementMods.lua =====
 local MovementConfig, MovementService, MovementMods = (function()
