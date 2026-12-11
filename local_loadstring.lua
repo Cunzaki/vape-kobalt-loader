@@ -1062,37 +1062,66 @@ local function lineState(origin, part, point)
 end
 
 -- ── Hitbox Expander ──────────────────────────────────────────────────────────
--- The universal HitBoxes module inflates the client-side Size of an entity's Head or RootPart.
--- The server judges claims against the real part, so everything here that picks or sends a point
--- on a body works from the size with the inflation taken back out. Only Head matters for bullets:
--- Hitbox.passThrough lets shots through a HumanoidRootPart, so an expanded RootPart catches nothing.
+-- The KOBALT HitBoxes module (Blatant/HitBoxes.lua) grows enemy Heads and records each one's real
+-- size in kobalt.hitboxOriginal. The server judges claims against the real part, so everything here
+-- that picks or sends a point on a body works from that recorded size, not from a subtraction.
 
-local function expandedBy(ent, part)
-	local mod = vape.Modules.HitBoxes
-	if not (mod and mod.Enabled and mod.Options) then return 0 end
-	local amount, which = mod.Options['Expand amount'], mod.Options['Part']
-	amount = amount and amount.Value or 0
-	if amount <= 0 or not which then return 0 end
-	if (which.Value == 'Head' and part == ent.Head) or (which.Value == 'RootPart' and part == ent.RootPart) then
-		return amount
-	end
-	return 0
+local function isExpanded(part)
+	local saved = kobalt.hitboxOriginal and kobalt.hitboxOriginal[part]
+	return saved ~= nil and part.Size ~= saved.Size
 end
 
 local function trueSize(ent, part)
-	local size, grown = part.Size, expandedBy(ent, part)
-	if grown <= 0 then return size end
-	return Vector3.new(math.max(size.X - grown, 0.1), math.max(size.Y - grown, 0.1), math.max(size.Z - grown, 0.1))
+	local saved = kobalt.hitboxOriginal and kobalt.hitboxOriginal[part]
+	return saved and saved.Size or part.Size
+end
+
+local function clampLocal(point, half)
+	return Vector3.new(
+		math.clamp(point.X, -half.X, half.X),
+		math.clamp(point.Y, -half.Y, half.Y),
+		math.clamp(point.Z, -half.Z, half.Z)
+	)
 end
 
 local function clampToTrueBox(ent, part, world)
+	return part.CFrame * clampLocal(part.CFrame:PointToObjectSpace(world), trueSize(ent, part) * 0.5)
+end
+
+-- Where a bullet that touched the grown box at `world`, travelling along `dir`, meets the real box.
+-- Slab test in the part's space; the claim then lies on the bullet's own path, which is what the
+-- server's replay of the shot can agree with. A bullet that only clipped the grown corner never
+-- meets the real box, so the claim is the real-box point closest to its path instead of the point
+-- closest to where it touched.
+local AXES = {'X', 'Y', 'Z'}
+local function claimOnTrueBox(ent, part, world, dir)
+	if typeof(dir) ~= 'Vector3' or dir.Magnitude < 1e-4 then return clampToTrueBox(ent, part, world) end
+	local cf = part.CFrame
 	local half = trueSize(ent, part) * 0.5
-	local local_ = part.CFrame:PointToObjectSpace(world)
-	return part.CFrame * Vector3.new(
-		math.clamp(local_.X, -half.X, half.X),
-		math.clamp(local_.Y, -half.Y, half.Y),
-		math.clamp(local_.Z, -half.Z, half.Z)
-	)
+	local o = cf:PointToObjectSpace(world)
+	local d = cf:VectorToObjectSpace(dir.Unit)
+	local span = part.Size.Magnitude + 1
+	local tMin, tMax = 0, span
+	for _, axis in AXES do
+		local oa, da, ha = o[axis], d[axis], half[axis]
+		if math.abs(da) < 1e-6 then
+			if math.abs(oa) > ha then tMin = math.huge break end
+		else
+			local t1, t2 = (-ha - oa) / da, (ha - oa) / da
+			if t1 > t2 then t1, t2 = t2, t1 end
+			tMin, tMax = math.max(tMin, t1), math.min(tMax, t2)
+			if tMin > tMax then break end
+		end
+	end
+	if tMin <= tMax then return cf * (o + d * tMin) end
+	local best, bestGap = nil, math.huge
+	for index = 0, 24 do
+		local p = o + d * (span * index / 24)
+		local c = clampLocal(p, half)
+		local gap = (p - c).Magnitude
+		if gap < bestGap then best, bestGap = c, gap end
+	end
+	return cf * best
 end
 
 -- ── Aim point ────────────────────────────────────────────────────────────────
@@ -1609,10 +1638,27 @@ local function installWeaponHooks()
 
 	-- Shots the game has already claimed a hit for, so Thick Bullet never sends a second claim.
 	local claimedShots, claimedCount = {}, 0
+	-- Origin and direction each shot left with, by shotId, so a claim on a grown head can be put where
+	-- that bullet's own path meets the real head.
+	local firedShots, firedCount = {}, 0
+
+	local function travelDir(payload)
+		local shot = firedShots[payload.shotId]
+		if not shot then return nil end
+		local fly = type(payload.fly) == 'number' and payload.fly or nil
+		if fly and ballistics and ballistics.velocity then
+			local stats = weaponStats()
+			local v0 = (stats and type(stats.v0) == 'number' and stats.v0 > 1) and stats.v0 or FALLBACK_SPEED
+			local drag = (stats and type(stats.drag) == 'number') and stats.drag or 0
+			local ok, vel = pcall(ballistics.velocity, shot.dir, v0, drag, fly)
+			if ok and typeof(vel) == 'Vector3' and vel.Magnitude > 1e-4 then return vel end
+		end
+		return payload.hitPos - shot.origin
+	end
 
 	-- The game's own claim for a shot on an expanded hitbox lands on the inflated surface, which is
-	-- outside the part the server checks. Pull it back inside the real box. Headshot Override moves a
-	-- body claim onto the head of the same character first.
+	-- outside the part the server checks. Move it onto the real box, on the bullet's path. Headshot
+	-- Override moves a body claim onto the head of the same character first.
 	kobalt.remoteFilters[hitRemote] = function(_, payload)
 		if type(payload) ~= 'table' then return end
 		if payload.shotId ~= nil then
@@ -1633,8 +1679,8 @@ local function installWeaponHooks()
 					payload.hitPos = clampToTrueBox(ent, head, payload.hitPos)
 					part = head
 				end
-				if expandedBy(ent, part) > 0 then
-					payload.hitPos = clampToTrueBox(ent, part, payload.hitPos)
+				if isExpanded(part) then
+					payload.hitPos = claimOnTrueBox(ent, part, payload.hitPos, travelDir(payload))
 				end
 			end
 		end
@@ -1712,7 +1758,10 @@ local function installWeaponHooks()
 	local function shape(_, payload)
 		local shot = pendingShot
 		pendingShot = nil
-		kobalt.tracerHint = nil
+		-- Where the bullet really starts (the camera in first person, not the viewmodel muzzle the
+		-- tracer is handed). Bullet Tracers draws from here for every shot, aimed or not.
+		kobalt.tracerHint = type(payload) == 'table' and typeof(payload.origin) == 'Vector3'
+			and {origin = payload.origin, at = os.clock()} or nil
 
 		if not (SilentAim.Enabled and shot and type(payload) == 'table') then return end
 		-- A solve whose shot never reached the remote; do not attach it to someone else's.
@@ -1734,16 +1783,19 @@ local function installWeaponHooks()
 			end
 		end
 		local target = shot.point
-
-		-- BulletTracers draws from the origin and direction actually sent.
-		if typeof(payload.dir) == 'Vector3' then
-			kobalt.tracerHint = {origin = origin, dir = payload.dir, at = os.clock()}
-		end
 		-- For hit effects, when the tracer's own endpoint is not the target (blocked, pierced).
 		kobalt.lastShotTarget = {entity = shot.entity, point = target, at = os.clock()}
 	end
 
 	kobalt.remoteFilters[fireRemote] = function(self, payload)
+		if type(payload) == 'table' and payload.shotId ~= nil and typeof(payload.origin) == 'Vector3' and typeof(payload.dir) == 'Vector3' then
+			firedCount += 1
+			if firedCount > 200 then
+				table.clear(firedShots)
+				firedCount = 1
+			end
+			firedShots[payload.shotId] = {origin = payload.origin, dir = payload.dir}
+		end
 		shape(self, payload)
 		pcall(thickAssist, payload)
 	end
@@ -2617,21 +2669,34 @@ end)()
 -- ===== Combat/BulletTracers.lua =====
 local ballistics = (function()
 
--- Bullet tracers that fly the bullet's real arc in real time.
+-- Bullet tracers that follow the real bullet, frame by frame.
 --
--- BallisticsFx.tracer is called once per pellet from fireOne with the muzzle position, the final
--- direction (after spread and SilentAim's redirect) and the weapon's real v0 and drag. Those are the
--- same inputs the game's own bullet walk uses, so the arc is rebuilt with Ballistics.position and
--- walked in the same 0.05 s slices stepSegment uses: it drops the way the bullet drops, ends where
--- the bullet ends (first solid, glass and ghost parts passed), and the streak travels at the bullet's
--- speed rather than appearing whole. Hooking this rather than a raycast means first person works,
--- because the camera ray the old version watched never runs there (WeaponClientService:1363).
+-- fireOne (WeaponClientService) sends WeaponFire, then calls BallisticsFx.tracer once per pellet (the
+-- first two) with the muzzle position, the pellet's direction and the weapon's real v0 and drag. The
+-- bullet itself does NOT start at that muzzle: in first person and ADS it starts at the camera, in
+-- third person at the character's muzzle (fireOne:1355). The old tracer flew from the viewmodel
+-- muzzle, so its arc ran parallel to the real one and ended somewhere the bullet never went.
+--
+-- Now:
+--   * The path is the real bullet's: origin from the WeaponFire payload (SilentAim's remote filter
+--     records it as kobalt.tracerHint), direction and v0/drag from this call, positions from
+--     Ballistics.position, the same function stepSegment walks. Drop and drag are therefore exact.
+--   * It still leaves the gun: the drawn line starts at the muzzle and eases onto the real path over
+--     the first few studs (From Muzzle).
+--   * It ends where the bullet ended. stepSegment calls BallisticsFx.stopTracer(handle, flyTime) at
+--     the exact moment the real bullet stops; that is hooked, so the tracer stops on the same point
+--     even when a target walks into or out of the path after the shot. Until the game reports, a walk
+--     of the same arc predicts the end.
+--   * One RenderStepped loop draws every bullet, so the streak moves at the bullet's real speed (or a
+--     chosen fraction of it) without a thread per shot.
 
 ballistics = kobalt.ballistics
 local runService = cloneref(game:GetService('RunService'))
 local collectionService = game:GetService('CollectionService')
 
-local BulletTracers, TracerColor, CoreWidth, GlowWidth, FadeTime, MissTracers, RealTime, TravelSpeed
+local BulletTracers, TracerColor, Style, TrailLength, RealTime, TravelSpeed, CoreWidth, GlowWidth
+local FadeTime, FadeStyle, Gradient, EndColor, HitTint, HitColor, Projectile, ProjectileSize
+local ImpactFlash, FromMuzzle, MissTracers, HideGame
 
 local fx, weaponService
 -- No cloneref: these are hooked, so they must be the module objects fireOne calls.
@@ -2648,66 +2713,33 @@ local function ensureFolder()
 	return tracerFolder
 end
 
--- ── Segments ─────────────────────────────────────────────────────────────────
--- One manager fades every live segment, instead of a thread per segment.
+-- ── Parts ────────────────────────────────────────────────────────────────────
+-- Pooled: a burst of fire would otherwise create and destroy hundreds of parts a second.
 
-local segments = {}
-local MAX_SEGMENTS = 600
-local managerConn
-
-local function stepSegments()
-	local now = os.clock()
-	for index = #segments, 1, -1 do
-		local seg = segments[index]
-		local t = (now - seg.born) / seg.life
-		if t >= 1 or not seg.core.Parent then
-			seg.core:Destroy()
-			seg.glow:Destroy()
-			table.remove(segments, index)
-		else
-			seg.core.Transparency = t
-			seg.glow.Transparency = 0.55 + t * 0.45
-		end
-	end
-end
-
-local function addSegment(from, to, color, coreWidth, glowWidth, life)
-	local offset = to - from
-	local dist = offset.Magnitude
-	if dist < 0.05 then return end
-	if #segments >= MAX_SEGMENTS then
-		local old = table.remove(segments, 1)
-		old.core:Destroy()
-		old.glow:Destroy()
-	end
-	local folder = ensureFolder()
-	local cf = CFrame.lookAt(from + offset / 2, to)
-
-	local function part(name, width, transparency)
-		local p = Instance.new('Part')
-		p.Name = name
-		p.Size = Vector3.new(width, width, dist)
-		p.CFrame = cf
-		p.Material = Enum.Material.Neon
-		p.Color = color
-		p.Transparency = transparency
+local pool = {}
+local function takePart(shape)
+	local p = table.remove(pool)
+	if not p then
+		p = Instance.new('Part')
 		p.Anchored = true
 		p.CanCollide = false
 		p.CanQuery = false
 		p.CanTouch = false
 		p.CastShadow = false
-		p.Parent = folder
-		return p
+		p.Material = Enum.Material.Neon
 	end
+	p.Shape = shape or Enum.PartType.Block
+	p.Parent = ensureFolder()
+	return p
+end
 
-	segments[#segments + 1] = {
-		core = part('TracerCore', coreWidth, 0),
-		glow = part('TracerGlow', glowWidth, 0.55),
-		born = os.clock(),
-		life = life
-	}
-	if not managerConn then
-		managerConn = runService.Heartbeat:Connect(stepSegments)
+local function freePart(p)
+	if not p then return end
+	if #pool < 300 then
+		p.Parent = nil
+		pool[#pool + 1] = p
+	else
+		p:Destroy()
 	end
 end
 
@@ -2741,18 +2773,16 @@ local function flightLimit(v0, drag)
 		local ok, value = pcall(weaponService.getStats)
 		stats = ok and type(value) == 'table' and value or nil
 	end
-	if stats and type(stats.range) == 'number' and ballistics and ballistics.timeFor then
+	if stats and type(stats.range) == 'number' and ballistics.timeFor then
 		local ok, value = pcall(ballistics.timeFor, v0, drag, stats.range)
 		if ok and type(value) == 'number' then limit = value end
 	end
 	return math.min(limit, 4)
 end
 
--- Walks the arc the way stepSegment does and returns the time and place the bullet ends.
--- `pierce` lets the walk run through everything but bodies, for a shot SilentAim armed Wallbang on.
--- Returns endT, endPos, hitPart (nil when the bullet runs out of range instead of hitting).
-local function walkArc(origin, dir, v0, drag, pierce)
-	local limit = flightLimit(v0, drag)
+-- Walks the arc the way stepSegment does (glass and pass-through parts continue the bullet).
+-- Returns endT, endPos, hitPart; hitPart is nil when the bullet runs out of range.
+local function walkArc(origin, dir, v0, drag, limit)
 	local seg = (type(ballistics.MAX_SEG) == 'number' and ballistics.MAX_SEG > 0) and ballistics.MAX_SEG or 0.05
 	local params = RaycastParams.new()
 	params.FilterType = Enum.RaycastFilterType.Exclude
@@ -2776,11 +2806,6 @@ local function walkArc(origin, dir, v0, drag, pierce)
 				local ok, value = pcall(pass, inst)
 				passes = ok and value
 			end
-			if not passes and pierce then
-				-- Only bodies stop a bullet Wallbang is carrying through cover.
-				local model = inst:FindFirstAncestorOfClass('Model')
-				passes = not (model and entitylib.getEntity(model))
-			end
 			if not passes then
 				local span = (target - previous).Magnitude
 				local frac = span > 0.0001 and math.clamp((hit.Position - previous).Magnitude / span, 0, 1) or 1
@@ -2794,7 +2819,7 @@ local function walkArc(origin, dir, v0, drag, pierce)
 	return limit, ballistics.position(origin, dir, v0, drag, limit), nil
 end
 
--- What the hit effects read to find where a hit landed. Recorded when the streak arrives.
+-- What the hit effects read to find where a hit landed.
 kobalt.lastImpact = nil
 
 local function entityOf(part)
@@ -2808,68 +2833,313 @@ local function entityOf(part)
 	return nil
 end
 
-local function tracerColour(saturationScale)
-	return Color3.fromHSV(TracerColor.Hue or 0.6, (TracerColor.Sat or 1) * (saturationScale or 1), TracerColor.Value or 1)
+local flights = {}
+local byHandle = setmetatable({}, {__mode = 'k'})
+local flashes = {}
+local segCount = 0
+local MAX_FLIGHTS = 64
+local MAX_SEGMENTS = 800
+-- Flight time per drawn chord. A bullet's sag over 0.02 s is a hundredth of a stud, so the chords are
+-- the curve; the frame rate decides how many a frame adds.
+local SAMPLE = 0.02
+-- From Muzzle: the drawn line joins the real path this many studs out.
+local MERGE_STUDS = 25
+-- How long after the predicted impact the real bullet gets to report it before the prediction is
+-- treated as wrong (the target moved out of the way) and the tracer flies on.
+local GRACE = 0.15
+
+local function realAt(f, t)
+	return ballistics.position(f.origin, f.dir, f.v0, f.drag, t)
 end
 
-local function fly(origin, dir, v0, drag, hint)
-	if not (ballistics and ballistics.position) then return end
-	if typeof(origin) ~= 'Vector3' or typeof(dir) ~= 'Vector3' or dir.Magnitude < 0.0001 then return end
-	dir = dir.Unit
-	v0 = type(v0) == 'number' and v0 > 1 and v0 or 2222
-	drag = type(drag) == 'number' and drag or 0
-
-	-- A tracer must always appear. A walk that errors falls back to a plain flight to the weapon's
-	-- range, and a shot that hits nothing is still drawn (faintly) rather than skipped.
-	local okWalk, endT, endPos, hitPart = pcall(walkArc, origin, dir, v0, drag, false)
-	if not okWalk then
-		endT, endPos, hitPart = 0.6, nil, nil
-		endPos = ballistics.position(origin, dir, v0, drag, endT)
+local function pointAt(f, t)
+	local p = realAt(f, t)
+	if f.mergeT > 0 and t < f.mergeT then
+		local k = 1 - t / f.mergeT
+		p += f.offset * (k * k * (3 - 2 * k))
 	end
+	return p
+end
 
-	local color = tracerColour(hitPart and 1 or (MissTracers.Enabled and 1 or 0.4))
-	local faint = (hitPart or MissTracers.Enabled) and 1 or 0.5
-	local core = (CoreWidth.Value or 3) / 100 * faint
-	local glow = (GlowWidth.Value or 8) / 100 * faint
-	local life = (FadeTime.Value or 4) / 10 * (hitPart and 1 or (MissTracers.Enabled and 1 or 0.6))
+local function noteImpact(f, pos, part)
+	local ent, model = entityOf(part)
+	f.hitPart = part
+	f.hitEnemy = ent ~= nil and ent.Targetable == true
+	kobalt.lastImpact = {position = pos, part = part, entity = ent, model = model, at = os.clock()}
+end
 
-	local function pointAt(t)
-		if t >= endT then return endPos end
-		return ballistics.position(origin, dir, v0, drag, t)
+local function freeSeg(seg)
+	freePart(seg.core)
+	freePart(seg.glow)
+	segCount -= 1
+end
+
+local function placeSeg(seg, from, to)
+	local offset = to - from
+	seg.len = offset.Magnitude
+	local cf = CFrame.lookAt(from + offset / 2, to)
+	seg.core.CFrame = cf
+	seg.glow.CFrame = cf
+end
+
+local function dropOldest()
+	for _, f in flights do
+		local seg = table.remove(f.segs, 1)
+		if seg then
+			freeSeg(seg)
+			return
+		end
 	end
+end
 
-	if RealTime.Enabled then
-		local speed = math.max((TravelSpeed.Value or 100) / 100, 0.02)
-		local start = os.clock()
-		local previousPos = origin
-		repeat
-			runService.Heartbeat:Wait()
-			if not alive() then return end
-			local t = math.min((os.clock() - start) * speed, endT)
-			local pos = pointAt(t)
-			addSegment(previousPos, pos, color, core, glow, life)
-			previousPos = pos
-		until t >= endT
-	else
-		-- Whole arc at once, still curved: chunked along the flight rather than one straight line.
-		local chunks = math.clamp(math.ceil(endT / 0.05), 1, 40)
-		local previousPos = origin
-		for index = 1, chunks do
-			local pos = pointAt(endT * index / chunks)
-			addSegment(previousPos, pos, color, core, glow, life)
-			previousPos = pos
+local function addSeg(f, from, to, t0, t1)
+	if (to - from).Magnitude < 0.01 then return end
+	if segCount >= MAX_SEGMENTS then dropOldest() end
+	local seg = {core = takePart(), glow = takePart(), t0 = t0, t1 = t1, born = os.clock(), len = 0}
+	placeSeg(seg, from, to)
+	segCount += 1
+	f.segs[#f.segs + 1] = seg
+	f.lastPos = to
+end
+
+local function extend(f, toT)
+	local guard = 0
+	while f.lastT < toT - 1e-6 and guard < 256 do
+		guard += 1
+		local step = SAMPLE
+		if f.mergeT > 0 and f.lastT < f.mergeT then step = math.min(step, f.mergeT / 4) end
+		local t1 = math.min(f.lastT + step, toT)
+		addSeg(f, f.lastPos, pointAt(f, t1), f.lastT, t1)
+		f.lastT = t1
+	end
+end
+
+-- Cuts everything drawn past flight time t (the game reported an earlier stop than was drawn).
+local function trim(f, t)
+	for index = #f.segs, 1, -1 do
+		local seg = f.segs[index]
+		if seg.t0 >= t then
+			freeSeg(seg)
+			table.remove(f.segs, index)
+		elseif seg.t1 > t then
+			placeSeg(seg, pointAt(f, seg.t0), pointAt(f, t))
+			seg.t1 = t
+		end
+	end
+	f.lastT = t
+	f.lastPos = pointAt(f, t)
+end
+
+local function finish(f, now)
+	f.doneAt = now
+	freePart(f.head)
+	f.head = nil
+	if ImpactFlash.Enabled and (f.hitPart or f.stopT) then
+		local part = takePart(Enum.PartType.Ball)
+		part.CFrame = CFrame.new(f.lastPos)
+		flashes[#flashes + 1] = {part = part, born = now, hit = f.hitEnemy}
+	end
+end
+
+local function colourOf(slider, satScale)
+	return Color3.fromHSV(slider.Hue or 0.6, (slider.Sat or 1) * (satScale or 1), slider.Value or 1)
+end
+
+local manager
+
+local function clearAll()
+	for _, f in flights do
+		for _, seg in f.segs do freeSeg(seg) end
+		freePart(f.head)
+	end
+	table.clear(flights)
+	for _, flash in flashes do freePart(flash.part) end
+	table.clear(flashes)
+	segCount = 0
+end
+
+local function update()
+	if not alive() then
+		if manager then manager:Disconnect() manager = nil end
+		clearAll()
+		return
+	end
+	local now = os.clock()
+	local speed = RealTime.Enabled and math.max(TravelSpeed.Value / 100, 0.02) or nil
+	local streak = speed ~= nil and Style.Value == 'Streak'
+	local trail = TrailLength.Value / 1000
+	local fade = FadeTime.Value / 10
+	local shrink = FadeStyle.Value ~= 'Fade'
+	local fadeOut = FadeStyle.Value ~= 'Shrink'
+	local opacity = TracerColor.Opacity or 1
+	local coreW, glowW = CoreWidth.Value / 100, GlowWidth.Value / 100
+
+	for fi = #flights, 1, -1 do
+		local f = flights[fi]
+		if not f.walked then
+			f.walked = true
+			local ok, t, pos, part = pcall(walkArc, f.origin, f.dir, f.v0, f.drag, f.limit)
+			if ok and part then
+				f.walkT = t
+				if not f.stopT then noteImpact(f, pos, part) end
+			end
+		end
+
+		local elapsed = now - f.born
+		local vt = speed and elapsed * speed or math.huge
+		local endT, final
+		if f.stopT then
+			endT, final = f.stopT, true
+		elseif f.walkT and (not speed or elapsed < f.walkT + GRACE) then
+			endT, final = f.walkT, not speed
+		else
+			if f.walkT then
+				-- The real bullet flew past the predicted impact without stopping: it was a miss there.
+				f.walkT, f.hitPart, f.hitEnemy = nil, nil, false
+			end
+			endT, final = f.limit, true
+		end
+		local headT = math.min(vt, endT)
+		if headT > f.lastT then extend(f, headT) end
+		if not f.doneAt and final and headT >= endT - 1e-6 then finish(f, now) end
+
+		local hit = f.hitPart ~= nil or f.stopT ~= nil
+		local full = hit or MissTracers.Enabled
+		local strength = full and 1 or 0.5
+		local tinted = HitTint.Enabled and f.hitEnemy
+		local base = tinted and colourOf(HitColor) or colourOf(TracerColor, full and 1 or 0.4)
+		local tail = Gradient.Enabled and not tinted and colourOf(EndColor) or nil
+		local life = fade * (full and 1 or 0.6)
+
+		if Projectile.Enabled and not f.doneAt then
+			f.head = f.head or takePart(Enum.PartType.Ball)
+			local size = math.max(ProjectileSize.Value, 0.05)
+			f.head.Size = Vector3.new(size, size, size)
+			f.head.CFrame = CFrame.new(f.lastPos)
+			f.head.Color = tail and base:Lerp(tail, math.clamp(headT / math.max(endT, 1e-3), 0, 1)) or base
+			f.head.Transparency = 1 - opacity
+		elseif f.head then
+			freePart(f.head)
+			f.head = nil
+		end
+
+		for si = #f.segs, 1, -1 do
+			local seg = f.segs[si]
+			local u
+			if streak then
+				u = (elapsed * speed - seg.t1) / trail
+			else
+				u = (now - seg.born) / life
+			end
+			if u >= 1 then
+				freeSeg(seg)
+				table.remove(f.segs, si)
+			else
+				u = math.max(u, 0)
+				local width = (shrink and (1 - u) or 1) * strength
+				local fadeBy = fadeOut and u or 0
+				local colour = tail and base:Lerp(tail, math.clamp(seg.t1 / math.max(endT, 1e-3), 0, 1)) or base
+				seg.core.Size = Vector3.new(coreW * width, coreW * width, seg.len)
+				seg.glow.Size = Vector3.new(glowW * width, glowW * width, seg.len)
+				seg.core.Color = colour
+				seg.glow.Color = colour
+				seg.core.Transparency = 1 - opacity * (1 - fadeBy)
+				seg.glow.Transparency = 1 - opacity * 0.45 * (1 - fadeBy)
+			end
+		end
+
+		if f.doneAt and #f.segs == 0 then
+			table.remove(flights, fi)
 		end
 	end
 
-	if hitPart then
-		local ent, model = entityOf(hitPart)
-		kobalt.lastImpact = {
-			position = endPos,
-			part = hitPart,
-			entity = ent,
-			model = model,
-			at = os.clock()
-		}
+	for index = #flashes, 1, -1 do
+		local flash = flashes[index]
+		local u = (now - flash.born) / 0.3
+		if u >= 1 then
+			freePart(flash.part)
+			table.remove(flashes, index)
+		else
+			local size = 0.2 + (flash.hit and 2 or 1.2) * (1 - (1 - u) ^ 3)
+			flash.part.Size = Vector3.new(size, size, size)
+			flash.part.Color = flash.hit and HitTint.Enabled and colourOf(HitColor) or colourOf(TracerColor)
+			flash.part.Transparency = 1 - opacity * (1 - u)
+		end
+	end
+
+	if #flights == 0 and #flashes == 0 and manager then
+		manager:Disconnect()
+		manager = nil
+	end
+end
+
+local function launch(muzzle, direction, v0, drag, handle)
+	if not (ballistics and ballistics.position) then return end
+	if typeof(muzzle) ~= 'Vector3' or typeof(direction) ~= 'Vector3' or direction.Magnitude < 0.0001 then return end
+	v0 = type(v0) == 'number' and v0 > 1 and v0 or 2222
+	drag = type(drag) == 'number' and drag or 0
+
+	-- WeaponFire went out a moment ago in the same fireOne call; its origin is where the bullet starts.
+	local hint = kobalt.tracerHint
+	local origin = hint and os.clock() - hint.at < 0.1 and hint.origin or muzzle
+	local f = {
+		origin = origin,
+		dir = direction.Unit,
+		v0 = v0,
+		drag = drag,
+		born = os.clock(),
+		limit = flightLimit(v0, drag),
+		lastT = 0,
+		segs = {},
+		offset = Vector3.zero,
+		mergeT = 0
+	}
+	local offset = muzzle - origin
+	if FromMuzzle.Enabled and offset.Magnitude > 0.05 and offset.Magnitude < 15 then
+		f.offset = offset
+		f.mergeT = MERGE_STUDS / v0
+	end
+	f.lastPos = pointAt(f, 0)
+
+	if #flights >= MAX_FLIGHTS then
+		local old = table.remove(flights, 1)
+		for _, seg in old.segs do freeSeg(seg) end
+		freePart(old.head)
+	end
+	flights[#flights + 1] = f
+	if type(handle) == 'table' then
+		byHandle[handle] = f
+		if HideGame.Enabled then handle.tEnd = 0 end
+	end
+	if not manager then
+		manager = runService.RenderStepped:Connect(function()
+			local ok, err = pcall(update)
+			if not ok then warn('[KOBALT] tracer error: ' .. tostring(err)) end
+		end)
+	end
+end
+
+-- The game says where its bullet stopped (stepSegment, on any solid hit). Authoritative over the walk.
+local function flightStopped(f, t)
+	if type(t) ~= 'number' or (f.stopT and f.stopT <= t) then return end
+	f.stopT = t
+	if f.lastT > t then
+		trim(f, t)
+	elseif f.doneAt and t > f.lastT then
+		extend(f, t)
+	end
+	if not (f.walkT and math.abs(f.walkT - t) < 0.003) then
+		-- Something other than what the walk predicted stopped it: find what.
+		local from = realAt(f, math.max(t - 0.05, 0))
+		local to = realAt(f, t)
+		local offset = to - from
+		if offset.Magnitude > 0.001 then
+			local params = RaycastParams.new()
+			params.FilterType = Enum.RaycastFilterType.Exclude
+			params.FilterDescendantsInstances = excludeList()
+			local hit = workspace:Raycast(from, offset + offset.Unit * 0.5, params)
+			if hit then noteImpact(f, hit.Position, hit.Instance) end
+		end
 	end
 end
 
@@ -2878,25 +3148,35 @@ end
 BulletTracers = vape.Categories.Render:CreateModule({
 	Name = 'Bullet Tracers',
 	Function = function(callback)
-		if not callback then
-			for _, seg in segments do
-				seg.core:Destroy()
-				seg.glow:Destroy()
-			end
-			table.clear(segments)
-		end
+		if not callback then clearAll() end
 	end,
-	ExtraText = function() return 'KOBALT' end,
-	Tooltip = 'Flies each bullet along its real arc at its real speed, so drop and travel time are visible'
+	ExtraText = function() return Style and Style.Value or nil end,
+	Tooltip = 'Draws each bullet along its real arc at its real speed, from your gun to exactly where the game stopped it'
 })
 TracerColor = BulletTracers:CreateColorSlider({
 	Name = 'Tracer Color',
 	Function = function() end
 })
+Style = BulletTracers:CreateDropdown({
+	Name = 'Style',
+	List = {'Full Path', 'Streak'},
+	Function = function() end,
+	Tooltip = 'Full Path leaves the whole arc behind the bullet. Streak is a moving tracer round: only the last stretch of flight is lit'
+})
+TrailLength = BulletTracers:CreateSlider({
+	Name = 'Trail Length',
+	Min = 10,
+	Max = 400,
+	Default = 60,
+	Suffix = 'ms',
+	Darker = true,
+	Tooltip = 'Streak: how much flight time stays lit behind the bullet'
+})
 RealTime = BulletTracers:CreateToggle({
 	Name = 'Real Time',
 	Default = true,
-	Tooltip = 'The streak travels at the bullet speed. Off draws the whole arc at once'
+	Function = function() end,
+	Tooltip = 'The tracer travels with the bullet. Off draws the whole arc at once'
 })
 TravelSpeed = BulletTracers:CreateSlider({
 	Name = 'Travel Speed',
@@ -2906,6 +3186,21 @@ TravelSpeed = BulletTracers:CreateSlider({
 	Suffix = '%',
 	Darker = true,
 	Tooltip = '100 is true bullet speed. Lower slows the tracer so the drop is easy to watch'
+})
+Projectile = BulletTracers:CreateToggle({
+	Name = 'Projectile',
+	Default = true,
+	Function = function() end,
+	Tooltip = 'A glowing round at the bullet position while it flies'
+})
+ProjectileSize = BulletTracers:CreateSlider({
+	Name = 'Projectile Size',
+	Min = 0.1,
+	Max = 2,
+	Default = 0.3,
+	Decimal = 10,
+	Suffix = ' studs',
+	Darker = true
 })
 CoreWidth = BulletTracers:CreateSlider({
 	Name = 'Core Width',
@@ -2930,53 +3225,97 @@ FadeTime = BulletTracers:CreateSlider({
 	Default = 4,
 	Decimal = 10,
 	Suffix = '0ms',
-	Tooltip = 'How long each part of the streak lingers; longer shows more of the arc'
+	Tooltip = 'Full Path: how long each part of the arc lingers'
+})
+FadeStyle = BulletTracers:CreateDropdown({
+	Name = 'Fade Style',
+	List = {'Fade', 'Shrink', 'Fade + Shrink'},
+	Function = function() end,
+	Tooltip = 'How a segment goes away: turns transparent, thins out, or both'
+})
+Gradient = BulletTracers:CreateToggle({
+	Name = 'Gradient',
+	Function = function() end,
+	Tooltip = 'Blends from Tracer Color at the muzzle to End Color at the impact'
+})
+EndColor = BulletTracers:CreateColorSlider({
+	Name = 'End Color',
+	DefaultHue = 0,
+	Darker = true,
+	Function = function() end
+})
+HitTint = BulletTracers:CreateToggle({
+	Name = 'Hit Tint',
+	Default = true,
+	Function = function() end,
+	Tooltip = 'Bullets that hit a player use Hit Color'
+})
+HitColor = BulletTracers:CreateColorSlider({
+	Name = 'Hit Color',
+	DefaultHue = 0,
+	DefaultSat = 0.85,
+	Darker = true,
+	Function = function() end
+})
+ImpactFlash = BulletTracers:CreateToggle({
+	Name = 'Impact Flash',
+	Default = true,
+	Function = function() end,
+	Tooltip = 'A burst where the bullet stopped; larger on a player hit'
+})
+FromMuzzle = BulletTracers:CreateToggle({
+	Name = 'From Muzzle',
+	Default = true,
+	Function = function() end,
+	Tooltip = 'Start the line at your gun and ease onto the true bullet path. Off starts at the true origin (the camera in first person)'
 })
 MissTracers = BulletTracers:CreateToggle({
 	Name = 'Miss Tracers',
+	Function = function() end,
 	Tooltip = 'Draw misses at full strength instead of faint'
 })
-
-local lastDraw = 0
+HideGame = BulletTracers:CreateToggle({
+	Name = 'Hide Game Tracer',
+	Function = function() end,
+	Tooltip = 'Ends the game\'s own thin tracer at once so only this one shows'
+})
 
 if fx and ballistics then
-	-- Stock copy is kept across reinjection, since re-requiring hands back the hooked table.
+	-- Stock copies are kept across reinjection, since re-requiring hands back the hooked table.
 	local store = shared.__kobaltTracerFx
 	if not store then
 		store = {original = fx.tracer}
 		shared.__kobaltTracerFx = store
 	end
+	-- Builds before this one did not hook stopTracer, so the live one is still stock the first time.
+	store.stop = store.stop or fx.stopTracer
+
 	fx.tracer = function(origin, direction, v0, drag, ...)
+		local handle = store.original(origin, direction, v0, drag, ...)
 		if alive() and BulletTracers.Enabled then
-			-- SilentAim knows the origin and direction it actually sent and whether Wallbang is carrying
-			-- the shot, which the muzzle position and unshifted path here cannot say.
-			local hint = kobalt.tracerHint
-			hint = hint and os.clock() - hint.at < 0.25 and hint or nil
-			local now = os.clock()
-			-- fireOne calls this once per pellet in the same instant; draw one.
-			if now - lastDraw > 0.02 then
-				lastDraw = now
-				local from = hint and hint.origin or origin
-				local dir = hint and hint.dir or direction
-				task.spawn(function()
-					local ok, err = pcall(fly, from, dir, v0, drag, hint)
-					if not ok then warn('[KOBALT] tracer error: ' .. tostring(err)) end
-				end)
-			end
+			local ok, err = pcall(launch, origin, direction, v0, drag, handle)
+			if not ok then warn('[KOBALT] tracer error: ' .. tostring(err)) end
 		end
-		return store.original(origin, direction, v0, drag, ...)
+		return handle
+	end
+	if store.stop then
+		fx.stopTracer = function(handle, t, ...)
+			if alive() and handle ~= nil then
+				local f = byHandle[handle]
+				if f then pcall(flightStopped, f, t) end
+			end
+			return store.stop(handle, t, ...)
+		end
 	end
 else
 	vape:CreateNotification('Bullet Tracers', 'BallisticsFx unavailable, tracers inactive', 10, 'alert')
 end
 
 vape:Clean(function()
-	if managerConn then managerConn:Disconnect() managerConn = nil end
-	for _, seg in segments do
-		seg.core:Destroy()
-		seg.glow:Destroy()
-	end
-	table.clear(segments)
+	if manager then manager:Disconnect() manager = nil end
+	clearAll()
+	for _, p in pool do p:Destroy() end
+	table.clear(pool)
 end)
 return ballistics
 end)()
@@ -4323,6 +4662,135 @@ InstantDrop = MovementMods:CreateToggle({
 })
 movementReady = true
 return MovementConfig, MovementService, MovementMods
+end)()
+-- ===== Blatant/HitBoxes.lua =====
+;(function()
+
+--[[
+	HitBoxes (KOBALT). Replaces the universal module of the same name, so profiles keep their settings.
+
+	Why the universal one misbehaved here:
+	  * It grew the part and left it solid and heavy. A Head grown by a few studs gained the mass of a
+	    crate and a collision box that snagged doorframes, ceilings and other characters, which is what
+	    left players unable to move. Here the grown Head is Massless, CanCollide and CanTouch off,
+	    re-asserted every Stepped (before physics) because the Humanoid puts CanCollide back on its Head.
+	    CanQuery stays on: the game's bullet walk is a plain raycast (no RespectCanCollide), so the
+	    grown box still catches bullets.
+	  * It offered RootPart, which catches nothing in KOBALT: Hitbox.passThrough lets every bullet
+	    through a HumanoidRootPart. Only the Head is expanded.
+	  * It remembered sizes forever and never put back a part whose owner stopped being a target
+	    (teammate, dead, filtered out), and SilentAim had to guess the real size by subtraction.
+
+	`kobalt.hitboxOriginal[part]` holds the real size of every part this has grown. SilentAim reads it
+	to keep aim points and hit claims inside the box the server actually checks.
+]]
+
+local runService = cloneref(game:GetService('RunService'))
+
+local HitBoxes, Targets, Expand
+local originals = setmetatable({}, {__mode = 'k'})
+kobalt.hitboxOriginal = originals
+
+local function restore(part, saved)
+	originals[part] = nil
+	if not part.Parent then return end
+	pcall(function()
+		part.Size = saved.Size
+		part.CanCollide = saved.CanCollide
+		part.CanTouch = saved.CanTouch
+		part.Massless = saved.Massless
+	end)
+end
+
+local function restoreAll()
+	for part, saved in originals do
+		restore(part, saved)
+	end
+	table.clear(originals)
+end
+
+local function wanted(entity)
+	if not entity.Targetable then return nil end
+	if entity.Player and not Targets.Players.Enabled then return nil end
+	if entity.NPC and not Targets.NPCs.Enabled then return nil end
+	local head = entity.Head
+	if not (head and head.Parent and head:IsA('BasePart')) then return nil end
+	return head
+end
+
+local grownThisFrame = {}
+local function step()
+	local amount = Expand.Value
+	table.clear(grownThisFrame)
+	if amount > 0 then
+		for _, entity in entitylib.List do
+			local head = wanted(entity)
+			if not head then continue end
+			grownThisFrame[head] = true
+			local saved = originals[head]
+			if not saved then
+				saved = {Size = head.Size, CanCollide = head.CanCollide, CanTouch = head.CanTouch, Massless = head.Massless}
+				originals[head] = saved
+			elseif saved.written and head.Size ~= saved.written then
+				-- The game resized the head itself (a rig swap, a scale change): that is the new real size.
+				saved.Size = head.Size
+			end
+			local size = saved.Size + Vector3.new(amount, amount, amount)
+			if head.Size ~= size then head.Size = size end
+			saved.written = head.Size
+			if head.CanCollide then head.CanCollide = false end
+			if head.CanTouch then head.CanTouch = false end
+			if not head.Massless then head.Massless = true end
+		end
+	end
+	-- Anything grown last frame that is no longer a target goes back to exactly what it was.
+	for part, saved in originals do
+		if not grownThisFrame[part] then restore(part, saved) end
+	end
+end
+
+local conn
+HitBoxes = vape.Categories.Blatant:CreateModule({
+	Name = 'HitBoxes',
+	Function = function(callback)
+		if conn then
+			conn:Disconnect()
+			conn = nil
+		end
+		if callback then
+			conn = runService.Stepped:Connect(function()
+				if not alive() then return end
+				local ok, err = pcall(step)
+				if not ok then warn('[KOBALT] HitBoxes: ' .. tostring(err)) end
+			end)
+		else
+			restoreAll()
+		end
+	end,
+	Tooltip = 'Grows enemy heads so bullets catch them. Collision and mass are switched off on the grown head so nobody gets stuck; hit claims are moved back onto the real head'
+})
+Targets = HitBoxes:CreateTargets({
+	Players = true
+})
+Expand = HitBoxes:CreateSlider({
+	Name = 'Expand amount',
+	Min = 0,
+	Max = 5,
+	Default = 1,
+	Decimal = 10,
+	Suffix = function(val)
+		return val == 1 and 'stud' or 'studs'
+	end,
+	Tooltip = 'Studs added to each side length of the head'
+})
+
+vape:Clean(function()
+	if conn then
+		conn:Disconnect()
+		conn = nil
+	end
+	restoreAll()
+end)
 end)()
 -- ===== Utility/Trolls.lua =====
 local Trolls = (function()
