@@ -835,6 +835,12 @@ do
 			hooked = hookfunction(probe.FireServer, function(self, ...)
 				local active = shared.__kobaltRemoteFilters
 				local filter = active and active[self]
+				-- The origin holder lives in shared because this hook outlives the generation that
+				-- installed it; a captured kobalt would be the previous generation's table.
+				if shared.__kobaltShot then
+					-- Stale walk state from a previous shot; filters do not take this as an argument.
+					shared.__kobaltShot.pendingOrigin = nil
+				end
 				if filter then
 					local allowed, verdict = pcall(filter, self, ...)
 					if allowed and verdict == false then return end
@@ -862,6 +868,11 @@ do
 				if getnamecallmethod() == 'FireServer' then
 					local active = shared.__kobaltRemoteFilters
 					local filter = active and active[self]
+					-- Consumed on every FireServer, filter or not: a stale origin would otherwise be
+					-- picked up by whatever position() call happened to run next.
+					if shared.__kobaltShot then
+						shared.__kobaltShot.pendingOrigin = nil
+					end
 					if filter then
 						local allowed, verdict = pcall(filter, self, ...)
 						if allowed and verdict == false then return end
@@ -915,6 +926,18 @@ do
 		-- Set by the modules. aimSolve(dir) returns a replacement direction, or nil to leave the
 		-- shot alone. noSpread / noDrop are plain flags.
 		kobalt.aimSolve = nil
+		-- Set together with aimSolve when SilentAim moves a shot's origin. fireOne builds the walk
+		-- this same frame, so the first position() call with the real origin claims it: that one
+		-- and every later call this frame are walked from the shifted point, the same point
+		-- WeaponFire sends. base.lua owns it because Ballistics.position is the only shared
+		-- chokepoint between the payload and the claim. Held in shared: the remote hook outlives
+		-- the generation that installed it and has to read the current one.
+		local shot = shared.__kobaltShot
+		if not shot then
+			shot = {}
+			shared.__kobaltShot = shot
+		end
+		shot.pendingOrigin = nil
 		kobalt.noSpread = false
 		kobalt.noDrop = false
 		-- SilentAim solves bullet drop itself, from the same Ballistics the server replays. A drop-free
@@ -946,6 +969,22 @@ do
 		end
 
 		ballistics.position = function(origin, dir, v0, drag, t)
+			-- A solved shot that moved its origin: the client walk must start where the claim says
+			-- it started, or the server rejects a hit the walk never claimed. Every consumer of this
+			-- table (the walk, BulletTracers) then follows the same path.
+			local pending = shot.pendingOrigin
+			if pending then
+				if typeof(origin) == 'Vector3' and (origin - pending.from).Magnitude < 0.02 then
+					-- The shot's own origin. The rest of this frame walks from the shifted point,
+					-- including the muzzle-LOS ray in third person so the claim and the walk agree.
+					pending.from = pending.to
+					origin = pending.to
+				elseif pending.from == pending.to and (origin - pending.to).Magnitude > 0.02 then
+					-- A different point on a path already shifted once: something else is still
+					-- walking the real muzzle. Let it go rather than distort an unrelated arc.
+					shot.pendingOrigin = nil
+				end
+			end
 			if not dropOff() then
 				return store.position(origin, dir, v0, drag, t)
 			end
@@ -1164,6 +1203,7 @@ ballistics = kobalt.ballistics
 
 local FALLBACK_SPEED = 2222
 local SilentAim, Target, Range, FovRadius, HitChance, AimPart, VisibleOnly, LeadOffset
+local Wallbang, WallbangDepth
 local AutoFire
 local Priority, Sticky
 local FovCircle, FovColor, FollowMouse, StatusText, Marker, MarkerColor, Snapline, Debug
@@ -1702,7 +1742,8 @@ local function candidates(origin, camera, aim)
 	local radius = FovRadius.Value
 	local unlimited = fovUnlimited()
 	local range = aimRange()
-	local needVision = VisibleOnly.Enabled
+	-- Wallbang fires from under the floor, so a line that is blocked from the muzzle is not a reason to skip.
+	local needVision = VisibleOnly.Enabled and not Wallbang.Enabled
 	local found = {}
 	local stats = weaponStats()
 	if AimPart.Value ~= 'Auto' then stats = nil end
@@ -2001,6 +2042,19 @@ local function arcState(origin, dir, flight, ent, stats)
 	return 'clear'
 end
 
+-- Wallbang origin: straight under the root, below the surface the root stands over. The bullet then
+-- leaves from under the terrain and rises to the target, passing under cover that sits on the floor.
+-- The caller still has to prove the arc from here is clear (arcState walks it the way the game does).
+local function undergroundOrigin()
+	local ent = entitylib.isAlive and entitylib.character
+	local root = ent and ent.RootPart
+	if not root then return nil end
+	groundParams.FilterDescendantsInstances = {ent.Character}
+	local hit = workspace:Raycast(root.Position, Vector3.new(0, -80, 0), groundParams)
+	local surface = hit and hit.Position.Y or (root.Position.Y - 3)
+	return Vector3.new(root.Position.X, surface - WallbangDepth.Value, root.Position.Z)
+end
+
 -- Set by aimSolve, read by the WeaponFire / WeaponHit hooks further down. One shot's worth.
 local pendingShot
 
@@ -2048,6 +2102,23 @@ local function aimSolve(camDir)
 	local state = arcState(origin, dir, flight, pick.entity, stats)
 		or lineState(origin, pick.part, pointOn(pick.entity, pick.part, pick.frac))
 	if state == 'unverified' then return nil end
+
+	-- Cover on the muzzle line: try the same target from under the floor. Taken only when that arc is
+	-- provably clear, so a shot never moves for nothing.
+	local shifted
+	if state == 'blocked' and Wallbang.Enabled then
+		local under = undergroundOrigin()
+		if under then
+			local d2, p2, f2 = solveDirection(under, pick.part, pick.frac, pick.entity, stats)
+			if d2 then
+				local s2 = arcState(under, d2, f2, pick.entity, stats)
+					or lineState(under, pick.part, pointOn(pick.entity, pick.part, pick.frac))
+				if s2 == 'clear' then
+					dir, point, shifted, state = d2, p2, under, s2
+				end
+			end
+		end
+	end
 	if state == 'blocked' and VisibleOnly.Enabled then return nil end
 
 	currentTarget, currentPoint, currentDist = pick.entity, point, pick.dist
@@ -2060,6 +2131,7 @@ local function aimSolve(camDir)
 		frac = pick.frac,
 		point = point,
 		origin = origin,
+		shift = shifted,
 		dir = dir,
 		stats = stats,
 		at = os.clock()
@@ -2331,6 +2403,21 @@ local function installWeaponHooks()
 		-- The target can die or despawn between the solve and the send; do not claim on a corpse.
 		if not (shot.part.Parent and eligible(shot.entity)) then return end
 
+		-- Wallbang: the shot leaves from under the floor. The payload, the walk and the tracer all start
+		-- from the shifted point; base.lua's position hook walks the game's bullet from there too.
+		if shot.shift and typeof(payload.origin) == 'Vector3' then
+			local dir, point = solveDirection(shot.shift, shot.part, shot.frac, shot.entity, shot.stats)
+			if dir then
+				local holder = shared.__kobaltShot
+				if holder then holder.pendingOrigin = {from = payload.origin, to = shot.shift} end
+				payload.origin = shot.shift
+				payload.dir = dir
+				kobalt.tracerHint = {origin = shot.shift, at = os.clock()}
+				kobalt.lastShotTarget = {entity = shot.entity, point = point or shot.point, at = os.clock()}
+				return
+			end
+		end
+
 		-- What the walk was solved from. The claim is only consistent if the server is told the same.
 		local claimed = typeof(payload.origin) == 'Vector3' and payload.origin or shot.origin
 		local origin = claimed
@@ -2350,6 +2437,7 @@ local function installWeaponHooks()
 	end
 
 	kobalt.remoteFilters[fireRemote] = function(self, payload)
+		shape(self, payload)
 		if type(payload) == 'table' and payload.shotId ~= nil and typeof(payload.origin) == 'Vector3' and typeof(payload.dir) == 'Vector3' then
 			firedCount += 1
 			if firedCount > 200 then
@@ -2358,7 +2446,6 @@ local function installWeaponHooks()
 			end
 			firedShots[payload.shotId] = {origin = payload.origin, dir = payload.dir}
 		end
-		shape(self, payload)
 		pcall(thickAssist, payload)
 	end
 end
@@ -2838,6 +2925,20 @@ AimPart = SilentAim:CreateDropdown({
 VisibleOnly = SilentAim:CreateToggle({
 	Name = 'Visible Only',
 	Tooltip = 'Skip targets behind cover'
+})
+Wallbang = SilentAim:CreateToggle({
+	Name = 'Wallbang',
+	Tooltip = 'When cover blocks the shot, fires it from a bullet origin under the terrain below you, rising to the target. Only used when that path is clear. The server sees an origin below your position, so keep Depth small'
+})
+WallbangDepth = SilentAim:CreateSlider({
+	Name = 'Wallbang Depth',
+	Min = 0.5,
+	Max = 12,
+	Default = 3,
+	Decimal = 10,
+	Suffix = 'studs',
+	Darker = true,
+	Tooltip = 'How far under the surface you stand on the bullet starts'
 })
 Priority = SilentAim:CreateDropdown({
 	Name = 'Priority',
