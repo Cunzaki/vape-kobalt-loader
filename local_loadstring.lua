@@ -652,7 +652,7 @@ run(function()
 	entitylib.refresh()
 end)
 
-for _, v in {'Killaura', 'Reach', 'Velocity', 'AutoClicker', 'NoClickDelay', 'TriggerBot', 'Spider', 'NoSlowdown', 'KeepSprint', 'SafeWalk', 'Parkour', 'MouseTP', 'Disabler', 'HumSpoofer', 'AntiRagdoll', 'TargetStrafe', 'Desync', 'Invisible', 'Jesus', 'Swim', 'MurderMystery'} do
+for _, v in {'Killaura', 'Reach', 'Velocity', 'AutoClicker', 'NoClickDelay', 'TriggerBot', 'Spider', 'NoSlowdown', 'KeepSprint', 'SafeWalk', 'Parkour', 'MouseTP', 'Disabler', 'HumSpoofer', 'AntiRagdoll', 'TargetStrafe', 'Desync', 'Invisible', 'Jesus', 'Swim', 'MurderMystery', 'AnimationPlayer'} do
 	vape:Remove(v)
 end
 
@@ -5744,6 +5744,252 @@ pcall(function()
 	vape:Clean(net.event('DamageTaken').OnClientEvent:Connect(function()
 		lastHit = os.clock()
 	end))
+end)
+end)()
+-- ===== Utility/AnimationHide.lua =====
+;(function()
+
+--[[
+	Animation Hide (KOBALT). Replaces AnimationPlayer in this game.
+
+	Plays the lay-down animation and sinks the body under the floor, while your own movement runs
+	exactly as if you were standing. The root is only ever lowered outside the physics step and
+	outside the camera pass:
+
+	  Heartbeat (after physics)   root lowered by `depth`: this is the CFrame that replicates
+	  RenderStep First            root put back, so CoreCamera (Camera+1) frames you from the real spot
+	  RenderStep Camera+2         root lowered again, so your own third-person view matches what others see
+	  Stepped (before physics)    root put back, so the Humanoid walks, jumps and lands normally
+
+	Depth is measured on the real pose every grounded frame: the top of every visible part of the lying
+	body down to the floor under you, plus Below Ground. It eases in and out at Sink Speed so the
+	replicated position never jumps several studs in one sample of the server's movement guard.
+
+	Phase switches collision off on every character part except the HumanoidRootPart, so the lying limbs
+	do not scrape or snag on the floor. The root keeps colliding, so walls still stop you (the Humanoid
+	stands on its own floor ray, not on part collision).
+]]
+
+local hideRun = cloneref(game:GetService('RunService'))
+
+local ANIM_ID = 'rbxassetid://181526230'
+local Priority = Enum.AnimationPriority.Action4
+local UP = Vector3.new(0, 1, 0)
+
+local AnimationHide, BelowGround, MaxDepth, SinkSpeed, SinkLocally, PhaseBody
+local wanted = false
+local hideConns = {}
+local hideAnim, hideTrack
+local depth, targetDepth = 0, 0
+local sunkRoot, sunkPos, sunkBy
+local collideSaved = setmetatable({}, {__mode = 'k'})
+local floorParams = RaycastParams.new()
+floorParams.FilterType = Enum.RaycastFilterType.Exclude
+floorParams.RespectCanCollide = true
+
+local function lift()
+	local root = sunkRoot
+	if not root then return end
+	sunkRoot = nil
+	-- Only undo our own offset: if something else moved the root since, that position is the real one.
+	if root.Parent and (root.Position - sunkPos).Magnitude < 0.05 then
+		root.CFrame = root.CFrame + UP * sunkBy
+	end
+end
+
+local function sink()
+	if sunkRoot or depth <= 0.001 then return end
+	local root = entitylib.isAlive and entitylib.character.RootPart
+	if not (root and root.Parent) then return end
+	root.CFrame = root.CFrame - UP * depth
+	sunkRoot, sunkPos, sunkBy = root, root.Position, depth
+end
+
+local function bodyTop(char, root)
+	local top = -math.huge
+	for _, part in char:GetDescendants() do
+		if part:IsA('BasePart') and part ~= root and part.Transparency < 1 then
+			local cf, size = part.CFrame, part.Size
+			local half = 0.5 * (math.abs(cf.RightVector.Y) * size.X + math.abs(cf.UpVector.Y) * size.Y + math.abs(cf.LookVector.Y) * size.Z)
+			top = math.max(top, cf.Y + half)
+		end
+	end
+	return top
+end
+
+local function measure(dt)
+	local ent = entitylib.isAlive and entitylib.character
+	if not ent then
+		depth, targetDepth = 0, 0
+		return
+	end
+	if not wanted then
+		targetDepth = 0
+	elseif ent.Humanoid.FloorMaterial ~= Enum.Material.Air then
+		-- Measured only on the ground: mid-jump the body rises but the floor does not, and the depth
+		-- would chase the jump.
+		floorParams.FilterDescendantsInstances = {ent.Character}
+		local hit = workspace:Raycast(ent.RootPart.Position, Vector3.new(0, -15, 0), floorParams)
+		if hit then
+			local top = bodyTop(ent.Character, ent.RootPart)
+			if top > -math.huge then
+				targetDepth = math.clamp(top - hit.Position.Y + BelowGround.Value, 0, MaxDepth.Value)
+			end
+		end
+	end
+	local step = SinkSpeed.Value * dt
+	depth = depth + math.clamp(targetDepth - depth, -step, step)
+end
+
+local function phase(on)
+	local ent = entitylib.isAlive and entitylib.character
+	if on and ent then
+		for _, part in ent.Character:GetDescendants() do
+			if part:IsA('BasePart') then
+				local want = part == ent.RootPart
+				if part.CanCollide ~= want then
+					if collideSaved[part] == nil then collideSaved[part] = part.CanCollide end
+					part.CanCollide = want
+				end
+			end
+		end
+	else
+		for part, was in collideSaved do
+			if part.Parent then part.CanCollide = was end
+		end
+		table.clear(collideSaved)
+	end
+end
+
+local function stopTrack()
+	local old = hideTrack
+	hideTrack = nil
+	if old then old:Stop(0.25) end
+end
+
+local function playOn(ent)
+	stopTrack()
+	if not (wanted and ent and ent.Humanoid) then return end
+	local animator = ent.Humanoid:FindFirstChildOfClass('Animator') or ent.Humanoid:WaitForChild('Animator', 5)
+	if not (animator and wanted) then return end
+	local ok, res = pcall(function()
+		return animator:LoadAnimation(hideAnim)
+	end)
+	if not ok or not res then
+		vape:CreateNotification('Animation Hide', 'failed to load animation: ' .. tostring(res), 5, 'warning')
+		return
+	end
+	local track = res
+	hideTrack = track
+	track.Priority = Priority
+	track.Looped = true
+	track:Play(0.25)
+	-- The game stops tracks on state changes; keep ours playing.
+	table.insert(hideConns, track.Stopped:Connect(function()
+		if hideTrack == track and wanted then track:Play(0.25) end
+	end))
+end
+
+local function teardown()
+	for _, c in hideConns do c:Disconnect() end
+	table.clear(hideConns)
+	pcall(hideRun.UnbindFromRenderStep, hideRun, 'KobaltHideLift')
+	pcall(hideRun.UnbindFromRenderStep, hideRun, 'KobaltHideSink')
+	lift()
+	phase(false)
+	stopTrack()
+	if hideAnim then
+		hideAnim:Destroy()
+		hideAnim = nil
+	end
+	depth, targetDepth = 0, 0
+end
+
+local function start()
+	if #hideConns > 0 then return end
+	hideAnim = Instance.new('Animation')
+	hideAnim.AnimationId = ANIM_ID
+	table.insert(hideConns, hideRun.Stepped:Connect(function()
+		lift()
+		if alive() and wanted and PhaseBody.Enabled then phase(true) elseif next(collideSaved) then phase(false) end
+	end))
+	table.insert(hideConns, hideRun.Heartbeat:Connect(function(dt)
+		if not alive() then return end
+		lift()
+		measure(dt)
+		if not wanted and depth <= 0.001 then
+			-- Eased all the way back up after being switched off.
+			teardown()
+			return
+		end
+		sink()
+	end))
+	hideRun:BindToRenderStep('KobaltHideLift', Enum.RenderPriority.First.Value, lift)
+	hideRun:BindToRenderStep('KobaltHideSink', Enum.RenderPriority.Camera.Value + 2, function()
+		if wanted and SinkLocally.Enabled then sink() end
+	end)
+	table.insert(hideConns, entitylib.Events.LocalAdded:Connect(function(ent)
+		depth, targetDepth, sunkRoot = 0, 0, nil
+		table.clear(collideSaved)
+		task.spawn(playOn, ent)
+	end))
+end
+
+AnimationHide = vape.Categories.Utility:CreateModule({
+	Name = 'Animation Hide',
+	Function = function(callback)
+		wanted = callback
+		if callback then
+			start()
+			if entitylib.isAlive then playOn(entitylib.character) end
+		else
+			-- Leave the loop running: it eases the body back up, then tears itself down.
+			stopTrack()
+			phase(false)
+		end
+	end,
+	Tooltip = 'Lays you down and sinks your body under the floor for other players, while you keep walking normally'
+})
+BelowGround = AnimationHide:CreateSlider({
+	Name = 'Below Ground',
+	Min = 0,
+	Max = 2,
+	Default = 0.2,
+	Decimal = 100,
+	Suffix = 'studs',
+	Tooltip = 'How far under the floor the highest point of your body sits'
+})
+MaxDepth = AnimationHide:CreateSlider({
+	Name = 'Max Depth',
+	Min = 1,
+	Max = 10,
+	Default = 5,
+	Decimal = 10,
+	Suffix = 'studs',
+	Tooltip = 'Never lowers your root further than this'
+})
+SinkSpeed = AnimationHide:CreateSlider({
+	Name = 'Sink Speed',
+	Min = 1,
+	Max = 30,
+	Default = 8,
+	Suffix = 'studs/s',
+	Tooltip = 'How fast you go under and come back up. Slow keeps the replicated position from jumping'
+})
+SinkLocally = AnimationHide:CreateToggle({
+	Name = 'Sink Locally',
+	Default = true,
+	Tooltip = 'Also show yourself sunk in third person. Your camera and movement follow the real position either way'
+})
+PhaseBody = AnimationHide:CreateToggle({
+	Name = 'Phase',
+	Default = true,
+	Tooltip = 'Turns collision off on your limbs so the lying body does not catch on the floor. Walls still stop you'
+})
+
+vape:Clean(function()
+	wanted = false
+	teardown()
 end)
 end)()
 ]==========]
