@@ -1131,7 +1131,7 @@ run(function()
 	entitylib.refresh()
 end)
 
-for _, v in {'Killaura', 'Reach', 'Velocity', 'AutoClicker', 'NoClickDelay', 'TriggerBot', 'Spider', 'NoSlowdown', 'KeepSprint', 'SafeWalk', 'Parkour', 'MouseTP', 'Disabler', 'HumSpoofer', 'AntiRagdoll', 'TargetStrafe', 'Desync', 'Invisible', 'Jesus', 'Swim', 'MurderMystery', 'AnimationPlayer'} do
+for _, v in {'Killaura', 'Reach', 'Velocity', 'AutoClicker', 'NoClickDelay', 'TriggerBot', 'Spider', 'NoSlowdown', 'KeepSprint', 'SafeWalk', 'Parkour', 'MouseTP', 'Disabler', 'HumSpoofer', 'AntiRagdoll', 'TargetStrafe', 'Desync', 'Invisible', 'Jesus', 'Swim', 'MurderMystery', 'AnimationPlayer', 'SpinBot'} do
 	vape:Remove(v)
 end
 
@@ -7017,6 +7017,504 @@ CarAccel = VehicleSpeed:CreateSlider({
 })
 
 vape:Clean(carRestore)
+end)()
+-- ===== Blatant/AntiAim.lua =====
+;(function()
+
+--[[
+	AntiAim (KOBALT). Replaces the universal SpinBot in this game.
+
+	What the server knows about where you look, on foot:
+
+	  Yaw    the HumanoidRootPart's rotation. Your client owns the character, so the root CFrame
+	         replicates as-is; there is no separate yaw value (LookUpdate only carries yaw in vehicles).
+	  Pitch  LookUpdate:FireServer(pitch), an UnreliableRemoteEvent sent by
+	         CharacterClientService.sendLook at most 15/s. The server stores it as the `AimPitch`
+	         attribute, and every other client poses your torso, head and arms from that (clamped to
+	         +-80). Nothing validates it (RE/kobalt/ANTICHEAT.md 2.1).
+
+	Yaw is faked the way Animation Hide sinks the body: the root is turned only outside the physics
+	pass and outside the camera pass, so your own movement, camera and aim never see it.
+
+	  Heartbeat (after physics)   root turned to the fake yaw: this is the CFrame that replicates
+	  RenderStep First            root turned back, so the camera frames the real you
+	  Stepped (before physics)    root turned back, in case no frame rendered in between
+
+	The turn keeps the root's position, and Animation Hide's lowering keeps the root's rotation, so the two
+	compose in either order. Pitch drops the game's own LookUpdate sends and sends the fake one instead;
+	the real pitch is sent again on the way out so the server does not keep the fake.
+
+	Off in vehicles (LookUpdate carries the turret yaw there), while deploying or seated, and pitch only
+	is off while holding a weapon with MinAimPitch (the Flare Gun: the server holds its shot to your
+	pitch).
+
+	Visualizer: a copy of your character with every texture, script and Humanoid stripped, drawn in the
+	chosen material. Each frame it copies your real joint poses and adds the fake yaw and the fake pitch,
+	so it stands where the server sees you. Hidden in first person, where it would wrap the camera.
+]]
+
+local aaRun = cloneref(game:GetService('RunService'))
+local aaRelocated = cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES
+local aaCamera, aaLookRemote, WeaponConfig
+pcall(function()
+	aaCamera = require(aaRelocated.Systems.Presentation.CameraSystem.SystemPackage.CameraClientService)
+end)
+pcall(function()
+	WeaponConfig = require(aaRelocated.Systems.Gameplay.WeaponSystem.SystemPackage.WeaponConfig)
+end)
+-- Net.unreliable waits for the remote; never on the build thread.
+task.spawn(function()
+	pcall(function()
+		aaLookRemote = require(aaRelocated.Utilities.Net).unreliable('LookUpdate')
+	end)
+end)
+
+local AntiAim, YawMode, YawOffset, JitterRange, SpinSpeed, PitchMode, PitchValue, SwitchRate
+local Visualizer, VizMaterial, VizColor, VizTransparency
+
+local PITCH_LIMIT = 80
+local SEND_GAP = 1 / 15
+-- LookUpdate is unreliable: a dropped packet would leave the server on an old value, so an unchanged
+-- pitch is still sent this often.
+local RESEND = 0.25
+
+-- Yaw state. `fakedRoot` is set only while the root is turned.
+local fakedRoot, fakedLook, fakedUp, realRot
+local lastYaw -- degrees added to the real yaw in the last replicated frame, or nil
+-- Pitch state.
+local pitchFiltering = false
+local ownSend = false
+local sentPitch, sentAt = nil, 0
+local fakePitch -- the pitch the server holds, or nil when it holds the real one
+-- Shared switch clock for Jitter and Random.
+local tickIndex, flip, randomYaw, randomPitch = -1, false, 0, 0
+
+local function realPitch()
+	local p = aaCamera and tonumber(aaCamera.getPitch()) or 0
+	return math.clamp(math.floor(p + 0.5), -PITCH_LIMIT, PITCH_LIMIT)
+end
+
+local function inFirstPerson()
+	return aaCamera ~= nil and aaCamera.isFPP() == true
+end
+
+local function blocked(char, hum)
+	return char:GetAttribute('InVehicle') == true
+		or char:GetAttribute('Deploy') ~= nil
+		or char:GetAttribute('Carried') == true
+		or hum.Sit
+end
+
+local function pitchGated(char)
+	local equipped = char:GetAttribute('Equipped')
+	local cfg = WeaponConfig and type(equipped) == 'string' and WeaponConfig.Weapons and WeaponConfig.Weapons[equipped]
+	return type(cfg) == 'table' and cfg.MinAimPitch ~= nil
+end
+
+local function advanceClock(now)
+	local index = math.floor(now * SwitchRate.Value)
+	if index ~= tickIndex then
+		tickIndex = index
+		flip = not flip
+		randomYaw = math.random(-180, 180)
+		randomPitch = math.random(-PITCH_LIMIT, PITCH_LIMIT)
+	end
+end
+
+local function yawFor(now)
+	local mode = YawMode.Value
+	local base = YawOffset.Value
+	if mode == 'Static' then
+		return base
+	elseif mode == 'Jitter' then
+		return base + (flip and 0.5 or -0.5) * JitterRange.Value
+	elseif mode == 'Spin' then
+		return base + (now * SpinSpeed.Value) % 360
+	elseif mode == 'Random' then
+		return base + randomYaw * JitterRange.Value / 180
+	end
+	return nil
+end
+
+local function pitchFor()
+	local mode = PitchMode.Value
+	if mode == 'Down' then
+		return -PITCH_LIMIT
+	elseif mode == 'Up' then
+		return PITCH_LIMIT
+	elseif mode == 'Zero' then
+		return 0
+	elseif mode == 'Custom' then
+		return math.floor(PitchValue.Value + 0.5)
+	elseif mode == 'Jitter' then
+		return flip and PITCH_LIMIT or -PITCH_LIMIT
+	elseif mode == 'Random' then
+		return randomPitch
+	end
+	return nil
+end
+
+-- ── Yaw ──────────────────────────────────────────────────────────────────────
+
+local function unturn()
+	local root = fakedRoot
+	if not root then return end
+	fakedRoot = nil
+	-- Only undo our own turn: if something else set the rotation since, that one is the real one.
+	if root.Parent then
+		local cf = root.CFrame
+		if (cf.LookVector - fakedLook).Magnitude < 1e-3 and (cf.UpVector - fakedUp).Magnitude < 1e-3 then
+			root.CFrame = CFrame.new(cf.Position) * realRot
+		end
+	end
+end
+
+local function turn(root, degrees)
+	local cf = root.CFrame
+	realRot = cf.Rotation
+	-- About world up through the root's own position: position is untouched, so whatever else moved
+	-- the root this frame (Animation Hide's sink) stays as it was.
+	local fake = CFrame.new(cf.Position) * CFrame.Angles(0, math.rad(degrees), 0) * realRot
+	root.CFrame = fake
+	fakedRoot, fakedLook, fakedUp = root, fake.LookVector, fake.UpVector
+end
+
+-- ── Pitch ────────────────────────────────────────────────────────────────────
+
+local function lookFilter()
+	-- Our own sends pass; the game's are replaced by them.
+	if ownSend then return true end
+	return false
+end
+
+local function sendPitch(value)
+	local remote = aaLookRemote
+	if not remote then return end
+	-- Called as a function, not a namecall: the namecall hook forwards allowed sends through
+	-- RemoteEvent.FireServer, which is not this remote's class.
+	ownSend = true
+	pcall(remote.FireServer, remote, value)
+	ownSend = false
+	sentPitch, sentAt = value, os.clock()
+end
+
+local function setFiltering(on)
+	if pitchFiltering == on then return end
+	pitchFiltering = on
+	if aaLookRemote then
+		kobalt.remoteFilters[aaLookRemote] = on and lookFilter or nil
+	end
+	if not on then
+		fakePitch = nil
+		-- The game only sends when its own pitch moves, and it believes the last one already went out.
+		local char = lplr.Character
+		if char and char:GetAttribute('InVehicle') ~= true and char:GetAttribute('Deploy') == nil then
+			sendPitch(realPitch())
+		end
+	end
+end
+
+local function pitchStep(char)
+	local value = AntiAim.Enabled and aaLookRemote and not pitchGated(char) and pitchFor() or nil
+	if value == nil then
+		setFiltering(false)
+		return
+	end
+	setFiltering(true)
+	fakePitch = value
+	local now = os.clock()
+	if now - sentAt >= SEND_GAP and (value ~= sentPitch or now - sentAt >= RESEND) then
+		sendPitch(value)
+	end
+end
+
+-- ── Visualizer ───────────────────────────────────────────────────────────────
+
+local STRIP = {'LuaSourceContainer', 'Humanoid', 'AnimationController', 'Animator', 'Sound', 'ParticleEmitter', 'Trail', 'Beam', 'Light', 'Decal', 'Clothing', 'ShirtGraphic', 'BodyColors', 'SurfaceAppearance', 'LayerCollector', 'ProximityPrompt', 'Highlight', 'ForceField', 'Fire', 'Smoke', 'Sparkles', 'Constraint', 'WrapLayer', 'WrapTarget', 'ClickDetector'}
+
+local ghost, ghostRoot, ghostFor, ghostPairs
+local ghostDirty, ghostBuiltAt = true, 0
+local ghostConns = {}
+
+local function dropGhost()
+	for _, c in ghostConns do c:Disconnect() end
+	table.clear(ghostConns)
+	if ghost then ghost:Destroy() end
+	ghost, ghostRoot, ghostFor, ghostPairs = nil, nil, nil, nil
+end
+
+local function stripped(inst)
+	-- Newer accessories hang on a RigidConstraint; without it they fall off the copy.
+	if inst:IsA('RigidConstraint') then return false end
+	for _, class in STRIP do
+		if inst:IsA(class) then return true end
+	end
+	return false
+end
+
+-- A joint's path from the character, with a counter for repeated names, so a real joint and its copy
+-- get the same key.
+local function jointMap(model)
+	local map, seen = {}, {}
+	for _, d in model:GetDescendants() do
+		if d:IsA('Motor6D') then
+			local names, node = {}, d
+			while node and node ~= model do
+				table.insert(names, 1, node.Name)
+				node = node.Parent
+			end
+			local key = table.concat(names, '/')
+			seen[key] = (seen[key] or 0) + 1
+			map[key .. '#' .. seen[key]] = d
+		end
+	end
+	return map
+end
+
+local function styleGhost()
+	if not ghost then return end
+	local color = Color3.fromHSV(VizColor.Hue or 0.55, VizColor.Sat or 1, VizColor.Value or 1)
+	local material = Enum.Material[VizMaterial.Value] or Enum.Material.ForceField
+	for _, d in ghost:GetDescendants() do
+		if d:IsA('BasePart') then
+			d.Material = material
+			d.Color = color
+			d.Transparency = d:GetAttribute('__aaHidden') and 1 or VizTransparency.Value
+		end
+	end
+end
+
+local function buildGhost(char)
+	dropGhost()
+	local root = char:FindFirstChild('HumanoidRootPart')
+	if not root then return end
+	local archivable = char.Archivable
+	char.Archivable = true
+	local ok, copy = pcall(char.Clone, char)
+	char.Archivable = archivable
+	if not (ok and copy) then return end
+
+	for _, d in copy:GetDescendants() do
+		if stripped(d) then
+			d:Destroy()
+		end
+	end
+	-- Tags would let game systems and other modules pick the copy up as a real character part.
+	for _, tag in copy:GetTags() do copy:RemoveTag(tag) end
+	for _, d in copy:GetDescendants() do
+		for _, tag in d:GetTags() do d:RemoveTag(tag) end
+		if d:IsA('BasePart') then
+			if d.Transparency >= 1 then d:SetAttribute('__aaHidden', true) end
+			d.CanCollide = false
+			d.CanTouch = false
+			d.CanQuery = false
+			d.CastShadow = false
+			d.Massless = true
+			d.Anchored = false
+			if d:IsA('MeshPart') then pcall(function() d.TextureID = '' end) end
+		elseif d:IsA('SpecialMesh') then
+			d.TextureId = ''
+		end
+	end
+	local copyRoot = copy:FindFirstChild('HumanoidRootPart')
+	if not copyRoot then
+		copy:Destroy()
+		return
+	end
+	copyRoot.Anchored = true
+	copy.Name = 'KobaltAntiAimGhost'
+
+	local real, mirror = jointMap(char), jointMap(copy)
+	local pairsList = {}
+	for key, joint in real do
+		local twin = mirror[key]
+		if twin then table.insert(pairsList, {joint, twin, joint.Name}) end
+	end
+
+	ghost, ghostRoot, ghostFor, ghostPairs = copy, copyRoot, char, pairsList
+	styleGhost()
+	ghostDirty, ghostBuiltAt = false, os.clock()
+	-- Equipping or dropping a weapon changes the model; rebuild then, not for every sound or effect.
+	local function dirty(child)
+		if child:IsA('Model') or child:IsA('BasePart') or child:IsA('Accessory') or child:IsA('Tool') then
+			ghostDirty = true
+		end
+	end
+	table.insert(ghostConns, char.ChildAdded:Connect(dirty))
+	table.insert(ghostConns, char.ChildRemoved:Connect(dirty))
+end
+
+-- Turns a joint about `pivot` (in Part0 space) by `degrees` of pitch, the way CharAnim applies it.
+local function tilt(joint, transform, pivot, degrees)
+	local c0 = joint.C0
+	return c0:Inverse() * (CFrame.new(pivot) * CFrame.Angles(math.rad(degrees), 0, 0) * CFrame.new(-pivot)) * c0 * transform
+end
+
+local HIP = Vector3.new(0, -1, 0)
+
+local function drawGhost()
+	local char = lplr.Character
+	local root = char and char:FindFirstChild('HumanoidRootPart')
+	local hum = char and char:FindFirstChildOfClass('Humanoid')
+	local show = AntiAim.Enabled and Visualizer.Enabled and alive() and root and hum and hum.Health > 0 and not inFirstPerson()
+	if not show then
+		if ghost then ghost.Parent = nil end
+		return
+	end
+	if ghostFor ~= char or not ghost or (ghostDirty and os.clock() - ghostBuiltAt > 0.3) then
+		buildGhost(char)
+		if not ghost then return end
+	end
+
+	-- Joints first, while the copy is out of the world, so it is never drawn half-posed.
+	local delta = fakePitch and (fakePitch - realPitch()) or 0
+	for _, pair in ghostPairs do
+		local joint, twin, name = pair[1], pair[2], pair[3]
+		if joint.Parent and twin.Parent then
+			twin.C0, twin.C1 = joint.C0, joint.C1
+			local transform = joint.Transform
+			if delta ~= 0 then
+				-- CharAnim splits pitch about 0.3 to the torso and 0.7 to the head and arms.
+				if name == 'RootJoint' then
+					transform = tilt(twin, transform, HIP, delta * 0.3)
+				elseif name == 'Neck' or name == 'Left Shoulder' or name == 'Right Shoulder' then
+					transform = tilt(twin, transform, twin.C0.Position, delta * 0.7)
+				end
+			end
+			twin.Transform = transform
+		end
+	end
+	-- At the root's current position (sunk, if Animation Hide sinks you locally) with the yaw the server
+	-- got last frame.
+	local cf = root.CFrame
+	ghostRoot.CFrame = CFrame.new(cf.Position) * CFrame.Angles(0, math.rad(lastYaw or 0), 0) * cf.Rotation
+	if ghost.Parent ~= workspace then ghost.Parent = workspace end
+end
+
+-- ── Loop ─────────────────────────────────────────────────────────────────────
+
+local function heartbeat()
+	unturn()
+	lastYaw = nil
+	if not alive() then return end
+	local char = lplr.Character
+	local root = char and char:FindFirstChild('HumanoidRootPart')
+	local hum = char and char:FindFirstChildOfClass('Humanoid')
+	if not (root and hum and hum.Health > 0) or blocked(char, hum) then
+		setFiltering(false)
+		return
+	end
+	advanceClock(os.clock())
+	local yaw = yawFor(os.clock())
+	if yaw and not root.Anchored then
+		turn(root, yaw)
+		lastYaw = yaw
+	end
+	pitchStep(char)
+end
+
+local function stop()
+	pcall(aaRun.UnbindFromRenderStep, aaRun, 'KobaltAntiAimRestore')
+	pcall(aaRun.UnbindFromRenderStep, aaRun, 'KobaltAntiAimGhost')
+	unturn()
+	lastYaw = nil
+	setFiltering(false)
+	dropGhost()
+end
+
+AntiAim = vape.Categories.Blatant:CreateModule({
+	Name = 'AntiAim',
+	Function = function(callback)
+		if callback then
+			AntiAim:Clean(aaRun.Heartbeat:Connect(heartbeat))
+			AntiAim:Clean(aaRun.Stepped:Connect(unturn))
+			aaRun:BindToRenderStep('KobaltAntiAimRestore', Enum.RenderPriority.First.Value, unturn)
+			-- After the camera (Camera+1) and Animation Hide's local sink (Camera+2).
+			aaRun:BindToRenderStep('KobaltAntiAimGhost', Enum.RenderPriority.Camera.Value + 3, drawGhost)
+		else
+			stop()
+		end
+	end,
+	Tooltip = 'Fakes the angles other players and the server see you at (yaw and pitch), while your own camera and aim stay real'
+})
+YawMode = AntiAim:CreateDropdown({
+	Name = 'Yaw',
+	List = {'Static', 'Jitter', 'Spin', 'Random', 'Off'},
+	Function = function() end,
+	Tooltip = 'Static - turned by Yaw Offset\nJitter - flips between Offset +- half of Width\nSpin - turns continuously at Spin Speed\nRandom - a random angle within Width around Offset\nOff - real yaw'
+})
+YawOffset = AntiAim:CreateSlider({
+	Name = 'Yaw Offset',
+	Min = -180,
+	Max = 180,
+	Default = 180,
+	Suffix = 'deg',
+	Tooltip = 'Added to your real facing. 180 faces backwards'
+})
+JitterRange = AntiAim:CreateSlider({
+	Name = 'Jitter Width',
+	Min = 0,
+	Max = 180,
+	Default = 60,
+	Suffix = 'deg',
+	Tooltip = 'How far Jitter and Random swing around the offset'
+})
+SpinSpeed = AntiAim:CreateSlider({
+	Name = 'Spin Speed',
+	Min = 30,
+	Max = 1440,
+	Default = 720,
+	Suffix = 'deg/s'
+})
+PitchMode = AntiAim:CreateDropdown({
+	Name = 'Pitch',
+	List = {'Down', 'Up', 'Zero', 'Custom', 'Jitter', 'Random', 'Off'},
+	Function = function() end,
+	Tooltip = 'What the server is told you look up or down at. The game limits it to +-80\nJitter flips between straight up and straight down'
+})
+PitchValue = AntiAim:CreateSlider({
+	Name = 'Custom Pitch',
+	Min = -PITCH_LIMIT,
+	Max = PITCH_LIMIT,
+	Default = -PITCH_LIMIT,
+	Suffix = 'deg'
+})
+SwitchRate = AntiAim:CreateSlider({
+	Name = 'Switch Rate',
+	Min = 1,
+	Max = 15,
+	Default = 8,
+	Suffix = '/s',
+	Tooltip = 'How often Jitter flips and Random picks a new angle. The pitch channel carries at most 15/s'
+})
+Visualizer = AntiAim:CreateToggle({
+	Name = 'Visualizer',
+	Default = true,
+	Function = function(callback)
+		if not callback then dropGhost() end
+	end,
+	Tooltip = 'Draws a copy of you at the angles the server sees, over your real character. Hidden in first person'
+})
+VizMaterial = AntiAim:CreateDropdown({
+	Name = 'Visualizer Material',
+	List = {'ForceField', 'Neon', 'Glass', 'SmoothPlastic'},
+	Function = function() styleGhost() end
+})
+VizColor = AntiAim:CreateColorSlider({
+	Name = 'Visualizer Color',
+	DefaultHue = 0.55,
+	Function = function() styleGhost() end
+})
+VizTransparency = AntiAim:CreateSlider({
+	Name = 'Visualizer Transparency',
+	Min = 0,
+	Max = 0.95,
+	Default = 0.2,
+	Decimal = 100,
+	Function = function() styleGhost() end
+})
+
+vape:Clean(stop)
 end)()
 ]==========]
 	gameScript = kobaltBuild
