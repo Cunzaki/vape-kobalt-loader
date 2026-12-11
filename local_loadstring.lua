@@ -7516,6 +7516,189 @@ VizTransparency = AntiAim:CreateSlider({
 
 vape:Clean(stop)
 end)()
+-- ===== Utility/NameHide.lua =====
+;(function()
+
+--[[
+	NameHide (KOBALT). Shows a fake name in place of your username and display name in every text on
+	your screen: the kill feed (HudClientService/Feed, which writes names upper-cased into rich text),
+	the squad list (HudClientService/Team), lobby screens, the Roblox player list, chat and escape
+	menu (CoreGui), and Vape's own GUI.
+
+	Every TextLabel and TextButton under those roots is watched: whenever its Text is written, your
+	names are swapped out before the frame is drawn. A name only matches as a whole word and in any
+	letter case, and an all-caps match gets an all-caps fake, so the feed keeps its style. Text boxes are
+	left alone: those hold what you type.
+
+	Your own screen only. Other players' clients draw your real name from their own copy of Players.
+]]
+
+local hidePlayers = cloneref(game:GetService('Players'))
+local hideMe = hidePlayers.LocalPlayer
+
+local NameHide, FakeName
+local hideRoots = {}
+local hideRootConns = {}
+-- obj -> Text-changed connection, for every text object being watched.
+local hideWatched = setmetatable({}, {__mode = 'k'})
+-- obj -> {orig = the game's text, set = what we wrote}, so turning off can put the game's text back.
+local hideSwapped = setmetatable({}, {__mode = 'k'})
+local hidePatterns = {}
+
+local function fakeName()
+	local v = FakeName and FakeName.Value or ''
+	return v ~= '' and v or 'Cunzaki'
+end
+
+-- A Lua pattern matching `name` in any letter case, as a whole word.
+local function caseless(name)
+	local out = {}
+	for i = 1, #name do
+		local c = name:sub(i, i)
+		if c:match('%a') then
+			out[#out + 1] = '[' .. c:lower() .. c:upper() .. ']'
+		elseif c:match('[%w_]') then
+			out[#out + 1] = c
+		else
+			out[#out + 1] = '%' .. c
+		end
+	end
+	return '%f[%w_]' .. table.concat(out) .. '%f[^%w_]'
+end
+
+local function buildPatterns()
+	table.clear(hidePatterns)
+	local names = {}
+	for _, n in {hideMe.Name, hideMe.DisplayName} do
+		if type(n) == 'string' and n ~= '' and n:lower() ~= fakeName():lower() and not table.find(names, n) then
+			table.insert(names, n)
+		end
+	end
+	-- Longer first, so a display name that contains the username is not half-replaced.
+	table.sort(names, function(a, b) return #a > #b end)
+	for _, n in names do
+		table.insert(hidePatterns, caseless(n))
+	end
+end
+
+local function swapText(text)
+	if type(text) ~= 'string' or text == '' then return text end
+	local fake = fakeName()
+	for _, pat in hidePatterns do
+		text = text:gsub(pat, function(m)
+			if m:upper() == m and m:lower() ~= m then return fake:upper() end
+			return fake
+		end)
+	end
+	return text
+end
+
+local function fixText(obj)
+	local text = obj.Text
+	local new = swapText(text)
+	if new ~= text then
+		hideSwapped[obj] = {orig = text, set = new}
+		pcall(function() obj.Text = new end)
+	end
+end
+
+local function watchText(obj)
+	local class = obj.ClassName
+	if class ~= 'TextLabel' and class ~= 'TextButton' then return end
+	if hideWatched[obj] then return end
+	local ok, conn = pcall(function()
+		return obj:GetPropertyChangedSignal('Text'):Connect(function()
+			if NameHide.Enabled then fixText(obj) end
+		end)
+	end)
+	if not ok then return end
+	hideWatched[obj] = conn
+	fixText(obj)
+end
+
+local function gatherRoots()
+	table.clear(hideRoots)
+	local function add(root)
+		if root and not table.find(hideRoots, root) then table.insert(hideRoots, root) end
+	end
+	add(hideMe:FindFirstChildOfClass('PlayerGui'))
+	pcall(function() add(cloneref(game:GetService('CoreGui'))) end)
+	-- Vape's own GUI lives here on executors that hide it from CoreGui.
+	if gethui then pcall(function() add(gethui()) end) end
+	-- Billboards and lobby boards built in the world.
+	add(workspace)
+end
+
+local function hideStop()
+	for _, c in hideRootConns do c:Disconnect() end
+	table.clear(hideRootConns)
+	for obj, conn in hideWatched do
+		conn:Disconnect()
+		hideWatched[obj] = nil
+	end
+	for obj, rec in hideSwapped do
+		-- Only text still showing our swap: anything newer was written by the game since.
+		if obj.Parent and obj.Text == rec.set then
+			pcall(function() obj.Text = rec.orig end)
+		end
+		hideSwapped[obj] = nil
+	end
+end
+
+local function hideStart()
+	buildPatterns()
+	gatherRoots()
+	for _, root in hideRoots do
+		table.insert(hideRootConns, root.DescendantAdded:Connect(function(obj)
+			if NameHide.Enabled then watchText(obj) end
+		end))
+	end
+	for _, root in hideRoots do
+		local ok, list = pcall(root.GetDescendants, root)
+		if ok then
+			for _, obj in list do
+				if not NameHide.Enabled then return end
+				watchText(obj)
+			end
+		end
+	end
+end
+
+NameHide = vape.Categories.Utility:CreateModule({
+	Name = 'NameHide',
+	Function = function(callback)
+		if callback then
+			hideStart()
+		else
+			hideStop()
+		end
+	end,
+	Tooltip = 'Replaces your username and display name with a fake name everywhere on your screen: kill feed, squad list, player list, chat. Other players still see your real name'
+})
+FakeName = NameHide:CreateTextBox({
+	Name = 'Fake Name',
+	Default = 'Cunzaki',
+	Function = function()
+		if not NameHide.Enabled then return end
+		buildPatterns()
+		-- Put the game's text back and swap again with the new name. Snapshot first: the swap writes
+		-- new entries, which a table must not get while it is being walked.
+		local redo = {}
+		for obj, rec in hideSwapped do
+			if obj.Parent and obj.Text == rec.set then
+				redo[obj] = rec.orig
+			end
+		end
+		for obj, orig in redo do
+			hideSwapped[obj] = nil
+			pcall(function() obj.Text = orig end)
+			fixText(obj)
+		end
+	end
+})
+
+vape:Clean(hideStop)
+end)()
 ]==========]
 	gameScript = kobaltBuild
 	if writefile then pcall(writefile, 'newvape/games/116409709288055.lua', kobaltBuild) end
