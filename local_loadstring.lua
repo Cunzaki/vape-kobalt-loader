@@ -1124,6 +1124,29 @@ local function claimOnTrueBox(ent, part, world, dir)
 	return cf * best
 end
 
+-- Closest approach of the segment a->b to a part's real box. The distance from a point on a line to a
+-- convex box is convex along the line, so a ternary search finds the minimum. Returns the gap, the
+-- fraction along a->b where it happens, and the point on the real box nearest the segment.
+local function segmentToTrueBox(ent, part, a, b)
+	local cf = part.CFrame
+	local half = trueSize(ent, part) * 0.5
+	local la, lb = cf:PointToObjectSpace(a), cf:PointToObjectSpace(b)
+	local delta = lb - la
+	local function gapAt(frac)
+		local p = la + delta * frac
+		return (p - clampLocal(p, half)).Magnitude
+	end
+	local lo, hi = 0, 1
+	for _ = 1, 32 do
+		local m1, m2 = lo + (hi - lo) / 3, hi - (hi - lo) / 3
+		if gapAt(m1) <= gapAt(m2) then hi = m2 else lo = m1 end
+	end
+	local frac = (lo + hi) / 2
+	local p = la + delta * frac
+	local c = clampLocal(p, half)
+	return (p - c).Magnitude, frac, cf * c
+end
+
 -- ── Aim point ────────────────────────────────────────────────────────────────
 -- A point is a body part plus a fraction of its real half-height (the same normalised Y the
 -- game's Hitbox.zoneFromNormalized turns into a damage zone). Fixed modes aim at a part's centre.
@@ -1641,6 +1664,7 @@ local function installWeaponHooks()
 	-- Origin and direction each shot left with, by shotId, so a claim on a grown head can be put where
 	-- that bullet's own path meets the real head.
 	local firedShots, firedCount = {}, 0
+	local headshotClaim
 
 	local function travelDir(payload)
 		local shot = firedShots[payload.shotId]
@@ -1654,6 +1678,38 @@ local function installWeaponHooks()
 			if ok and typeof(vel) == 'Vector3' and vel.Magnitude > 1e-4 then return vel end
 		end
 		return payload.hitPos - shot.origin
+	end
+
+	-- Headshot Override. The bullet stopped on the body at hitPos; look back along the stretch of path
+	-- it just flew for the head's closest approach. Within Head Reach the claim moves to the point on
+	-- the real head nearest that path, at the flight time the bullet passed it, so the claim still
+	-- describes a bullet the server's replay could have flown. Further than that the body hit stands:
+	-- a sure body hit beats a head claim the server throws out.
+	local LOOKBACK = 40
+	function headshotClaim(ent, head, payload)
+		local reach = kobalt.headshotReach or 4
+		local dir = travelDir(payload)
+		local point, gap, fly
+		if typeof(dir) == 'Vector3' and dir.Magnitude > 1e-4 then
+			local unit = dir.Unit
+			local frac
+			gap, frac, point = segmentToTrueBox(ent, head, payload.hitPos - unit * LOOKBACK, payload.hitPos)
+			if type(payload.fly) == 'number' then
+				local stats = weaponStats()
+				local v0 = (stats and type(stats.v0) == 'number' and stats.v0 > 1) and stats.v0 or FALLBACK_SPEED
+				local drag = (stats and type(stats.drag) == 'number') and stats.drag or 0
+				local speed = math.max(v0 * math.exp(-drag * payload.fly), 1)
+				fly = math.max(payload.fly - (1 - frac) * LOOKBACK / speed, 0)
+			end
+		else
+			point = clampToTrueBox(ent, head, payload.hitPos)
+			gap = (point - payload.hitPos).Magnitude
+		end
+		if gap > reach then return false end
+		payload.part = head
+		payload.hitPos = point
+		if fly then payload.fly = fly end
+		return true
 	end
 
 	-- The game's own claim for a shot on an expanded hitbox lands on the inflated surface, which is
@@ -1674,21 +1730,72 @@ local function installWeaponHooks()
 			local ent = entitylib.getEntity(part.Parent)
 			if ent then
 				local head = ent.Head
+				local onHead = false
 				if kobalt.headshotOverride and head and head.Parent and part ~= head and isEnemy(ent) then
-					payload.part = head
-					payload.hitPos = clampToTrueBox(ent, head, payload.hitPos)
-					part = head
+					onHead = headshotClaim(ent, head, payload)
+					if onHead then part = head end
 				end
-				if isExpanded(part) then
+				if not onHead and isExpanded(part) then
 					payload.hitPos = claimOnTrueBox(ent, part, payload.hitPos, travelDir(payload))
 				end
 			end
 		end
 	end
 
-	-- Thick Bullet: the game's walk is a hairline ray, so a shot that passes beside a body claims
-	-- nothing. This walks the same arc with a sphere of the chosen radius and, if the game made no claim
-	-- of its own, sends one for the first enemy part the thick bullet touches before cover.
+	-- Thick Bullet. The game's walk is a hairline ray, so a shot that passes beside a body claims
+	-- nothing. This flies the same arc next to the real bullet and in step with it, so a body is tested
+	-- where it stands when the bullet actually gets there, not where it stood at the trigger pull.
+	-- Cover is found with the same hairline the game uses: a sphere would stop on a doorframe or the
+	-- ground the bullet clears. Only bodies get the thickness. When the path passes within Thickness of
+	-- an enemy and the game made no claim of its own, this claims the highest-damage part in reach, at
+	-- the point on its real box nearest the path and the flight time the bullet passed it.
+
+	-- Best part on the first enemy the segment a->b passes within `radius` of, or nil.
+	local function thickCandidate(a, b, radius, class, pass)
+		local length = (b - a).Magnitude
+		local axis = length > 1e-4 and (b - a) / length or Vector3.zero
+		local headReach = kobalt.headshotOverride and math.max(kobalt.headshotReach or 0, radius) or radius
+		local chosen
+		for _, ent in entitylib.List do
+			if not eligible(ent) then continue end
+			local centre = ent.RootPart.Position
+			local along = math.clamp((centre - a):Dot(axis), 0, length)
+			if (centre - (a + axis * along)).Magnitude > headReach + 8 then continue end
+			local best, first, head
+			for _, part in ent.Character:GetChildren() do
+				if not part:IsA('BasePart') then continue end
+				if pass then
+					local okPass, through = pcall(pass, part)
+					if okPass and through then continue end
+				end
+				local gap, frac, point = segmentToTrueBox(ent, part, a, b)
+				if part == ent.Head then head = {part = part, point = point, frac = frac, gap = gap, mult = math.huge} end
+				if gap > radius then continue end
+				local mult = 1
+				if hitbox then
+					local okZone, zone = pcall(hitbox.zoneFor, ent.Character, part, point)
+					if okZone then
+						local okMult, value = pcall(hitbox.mult, class, zone)
+						if okMult and type(value) == 'number' then mult = value end
+					end
+				end
+				first = math.min(first or frac, frac)
+				if not best or mult > best.mult + 1e-6 then
+					best = {part = part, point = point, frac = frac, gap = gap, mult = mult}
+				end
+			end
+			-- Headshot Override reaches a little further for the head of a body the bullet does brush.
+			if best and head and best.part ~= head.part and kobalt.headshotOverride and head.gap <= headReach then
+				best = head
+			end
+			if best and (not chosen or first < chosen.first) then
+				chosen = best
+				chosen.first = first
+			end
+		end
+		return chosen
+	end
+
 	local function thickAssist(payload)
 		local radius = kobalt.thickBullet
 		if not (radius and radius > 0 and type(payload) == 'table' and ballistics) then return end
@@ -1697,7 +1804,9 @@ local function installWeaponHooks()
 		local stats = weaponStats()
 		local v0 = (stats and type(stats.v0) == 'number' and stats.v0 > 1) and stats.v0 or FALLBACK_SPEED
 		local drag = (stats and type(stats.drag) == 'number') and stats.drag or 0
+		local class = (stats and (stats.damageClass or stats.class)) or 'AR'
 		dir = dir.Unit
+		local born = os.clock()
 		task.spawn(function()
 			local params = RaycastParams.new()
 			params.FilterType = Enum.RaycastFilterType.Exclude
@@ -1706,18 +1815,27 @@ local function installWeaponHooks()
 			if tracers then ignore[#ignore + 1] = tracers end
 			local store = shared.__kobaltPassThrough
 			local pass = store and store.original
+			local step = (type(ballistics.MAX_SEG) == 'number' and ballistics.MAX_SEG > 0) and ballistics.MAX_SEG or 0.05
 			local limit = maxFlight(stats, v0, drag)
 			local previous, t = origin, 0
 			while t < limit - 1e-4 do
-				local nextT = math.min(t + 0.06, limit)
+				-- Keep pace with the real bullet.
+				while os.clock() - born < t do
+					runService.Heartbeat:Wait()
+					if not alive() or claimedShots[id] then return end
+				end
+				if claimedShots[id] then return end
+				local nextT = math.min(t + step, limit)
 				local ok, point = pcall(ballistics.position, origin, dir, v0, drag, nextT)
 				if not (ok and typeof(point) == 'Vector3') then return end
-				local from = previous
-				for _ = 1, 6 do
+
+				-- Where the hairline stops in this chord, if it does.
+				local stopAt, from = nil, previous
+				for _ = 1, 8 do
 					local offset = point - from
 					if offset.Magnitude < 0.001 then break end
 					params.FilterDescendantsInstances = ignore
-					local hit = workspace:Spherecast(from, radius, offset, params)
+					local hit = workspace:Raycast(from, offset, params)
 					if not hit then break end
 					local inst = hit.Instance
 					local passes = collectionService:HasTag(inst, 'Glass')
@@ -1726,30 +1844,34 @@ local function installWeaponHooks()
 						passes = okPass and value
 					end
 					if not passes then
-						local model = inst:FindFirstAncestorOfClass('Model')
-						local ent = model and entitylib.getEntity(model)
-						if ent and inst:IsA('BasePart') and eligible(ent) then
-							local span = (point - previous).Magnitude
-							local share = span > 0.0001 and math.clamp((hit.Position - previous).Magnitude / span, 0, 1) or 1
-							local fly = t + (nextT - t) * share
-							-- Give the game's own walk the time it needs to claim first.
-							task.wait(fly + 0.3)
-							if claimedShots[id] or not alive() then return end
-							claimedShots[id] = true
-							kobalt.fireServer(hitRemote, {
-								shotId = id,
-								part = inst,
-								hitPos = hit.Position,
-								hitNormal = hit.Normal,
-								fly = fly,
-								pellet = 1
-							})
-						end
-						return
+						stopAt = hit.Position
+						break
 					end
 					ignore[#ignore + 1] = inst
 					from = hit.Position + offset.Unit * 0.05
 				end
+
+				local chordEnd = stopAt or point
+				local cand = thickCandidate(previous, chordEnd, radius, class, pass)
+				if cand then
+					local span = (point - previous).Magnitude
+					local share = span > 1e-4 and (chordEnd - previous).Magnitude / span * cand.frac or 0
+					local fly = t + (nextT - t) * share
+					-- The game steps this same chord now too; if its hairline hit a body it claims first.
+					task.wait(0.1)
+					if claimedShots[id] or not alive() then return end
+					claimedShots[id] = true
+					kobalt.fireServer(hitRemote, {
+						shotId = id,
+						part = cand.part,
+						hitPos = cand.point,
+						hitNormal = -dir,
+						fly = fly,
+						pellet = 1
+					})
+					return
+				end
+				if stopAt then return end
 				previous, t = point, nextT
 			end
 		end)
@@ -2416,13 +2538,13 @@ end
 -- Penalties only. Crouch and Prone are bonuses, and ADSMoveScale / VehicleRecoil are not spread.
 local MOVE_PENALTIES = {'Walk', 'Run', 'Jump', 'VehicleSpread'}
 
-local STAT_KEYS = {'recoil', 'aimPunch', 'v0', 'drag', 'sway', 'equipTime', 'adsTime', 'tbs', 'tbsByMode'}
+local STAT_KEYS = {'recoil', 'aimPunch', 'v0', 'drag', 'sway', 'equipTime', 'adsTime', 'tbs', 'tbsByMode', 'range'}
 local savedStats = {}
-local flags = {spread = false, recoil = false, drop = false, flinch = false, instant = false, sway = false, equip = false, ads = false, rate = 1, bloom = false, moveSpread = false, speed = 1, headshot = false, thick = 0}
+local flags = {spread = false, recoil = false, drop = false, flinch = false, instant = false, sway = false, equip = false, ads = false, rate = 1, bloom = false, moveSpread = false, speed = 1, headshot = false, headReach = 4, thick = 0, range = false}
 local ready = false
 local NoMoveSpread
 local GunMods, NoSpread, NoRecoil, NoDrop, NoFlinch, NoSway, InstantEquip, InstantADS, InstantBullet, FireRate, NoBloom, Zeroing
-local FastBullet, BulletSpeed, HeadshotOverride, ThickBullet, BulletThickness
+local FastBullet, BulletSpeed, HeadshotOverride, HeadReach, ThickBullet, BulletThickness, MaxRange
 
 -- Also used for Zeroing slider
 local WeaponService
@@ -2496,6 +2618,13 @@ local function patch(stats)
 		-- Faster, not instant: the same arc and drag, started at a higher muzzle speed.
 		stats.v0 = saved.v0 * flags.speed
 	end
+	if flags.range and saved.range and type(stats.v0) == 'number' and stats.v0 > 0 then
+		-- fireOne despawns a bullet at min(timeFor(v0, drag, range), 4) s. Drag caps distance at v0/drag
+		-- and timeFor returns nil at that cap, so the range is set just under it (or to 4 s of flight
+		-- without drag): the bullet then lives the full 4 s the game allows.
+		local drag = type(stats.drag) == 'number' and stats.drag or 0
+		stats.range = drag < 0.0001 and stats.v0 * 4 or math.min(stats.v0 / drag * 0.999, stats.v0 * 4)
+	end
 	if flags.sway and saved.sway then stats.sway = 0 end
 	if flags.equip and saved.equipTime then stats.equipTime = 0 end
 	if flags.ads and saved.adsTime then stats.adsTime = 0 end
@@ -2526,6 +2655,7 @@ local function applyFunctions()
 	kobalt.noSpread = flags.spread
 	kobalt.noDrop = flags.drop
 	kobalt.headshotOverride = flags.headshot
+	kobalt.headshotReach = flags.headReach
 	kobalt.thickBullet = flags.thick > 0 and flags.thick or nil
 	if moveSaved and WeaponConfig then
 		for _, key in MOVE_PENALTIES do
@@ -2558,7 +2688,9 @@ local function applyAll()
 		moveSpread = on and NoMoveSpread.Enabled or false,
 		speed = (on and FastBullet.Enabled) and BulletSpeed.Value or 1,
 		headshot = on and HeadshotOverride.Enabled or false,
-		thick = (on and ThickBullet.Enabled) and BulletThickness.Value or 0
+		headReach = HeadReach.Value,
+		thick = (on and ThickBullet.Enabled) and BulletThickness.Value or 0,
+		range = on and MaxRange.Enabled or false
 	}
 	applyFunctions()
 	-- A weapon equipped before we loaded never went through our get() wrapper, so patch it directly.
@@ -2623,22 +2755,38 @@ BulletSpeed = GunMods:CreateSlider({
 HeadshotOverride = GunMods:CreateToggle({
 	Name = 'Headshot Override',
 	Function = applyAll,
-	Tooltip = 'A hit claim on an enemy body is rewritten to land on that enemy\'s head. The server may still judge it against its own replay'
+	Tooltip = 'A body hit is moved onto the head when the bullet passed within Head Reach of it, at the head point nearest the bullet path. Further than that the body hit is kept rather than risk a rejected claim'
+})
+HeadReach = GunMods:CreateSlider({
+	Name = 'Head Reach',
+	Min = 0.5,
+	Max = 10,
+	Decimal = 10,
+	Default = 4,
+	Function = applyAll,
+	Suffix = ' studs',
+	Darker = true,
+	Tooltip = 'How far from the bullet path the head may be for Headshot Override to take it. Lower is safer against server checks'
 })
 ThickBullet = GunMods:CreateToggle({
 	Name = 'Thick Bullet',
 	Function = applyAll,
-	Tooltip = 'Walks the bullet arc with a sphere instead of a hairline; if it brushes an enemy the game missed, sends the claim itself'
+	Tooltip = 'Bullets that pass within Thickness of an enemy count as hits. Walls still stop them exactly where the real bullet stops; the claim lands on the best-damage part in reach'
 })
 BulletThickness = GunMods:CreateSlider({
 	Name = 'Thickness',
 	Min = 0.2,
-	Max = 2,
+	Max = 4,
 	Decimal = 10,
 	Default = 0.6,
 	Function = applyAll,
 	Suffix = ' studs',
 	Darker = true
+})
+MaxRange = GunMods:CreateToggle({
+	Name = 'Infinite range',
+	Function = applyAll,
+	Tooltip = 'Bullets fly the full 4 s the game allows instead of despawning at the weapon range. The server applies its own range and damage falloff, so hits past the real range may not count'
 })
 Zeroing = GunMods:CreateSlider({
 	Name = 'Zeroing',
