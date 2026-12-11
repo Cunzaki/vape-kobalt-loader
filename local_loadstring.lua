@@ -6131,6 +6131,12 @@ ShowNearby = LootFilter:CreateToggle({Name = 'Show Count', Default = true})
 shared.__kobaltLootRarity = function(itemId)
 	return {id = itemId, weight = weightOf(itemId), rare = isRare(itemId), category = categoryOf(itemId)}
 end
+
+-- Instant Loot's 'Loot Filter' mode asks the same question this module's own pickup does.
+shared.__kobaltLootShouldTake = function(entry)
+	local ok, take = pcall(shouldTake, entry)
+	return ok and take or false
+end
 end)()
 -- ===== Utility/AutoHeal.lua =====
 ;(function()
@@ -6547,7 +6553,8 @@ end)()
 
 	The game picks loot in two ways: you press interact on the item you are looking at, or the server
 	auto-picks items near you on a slow tick. Both are what made looting feel like standing still. This
-	sends the game's own PickUp for every item in reach as soon as the game lists it (LootClientService
+	sends the game's own PickUp for every item in reach (that your chosen filter accepts, by default the game's
+	own Pickup settings) as soon as the game lists it (LootClientService
 	refreshes that list every 0.1 s, already limited to 8.5 studs and a clear line), so running over loot
 	takes it. Nothing new is asserted: each pick is the same InventoryAction PickUp the interact key sends,
 	per item at most every 0.4 s, and the server still decides range, space and ownership.
@@ -6557,13 +6564,48 @@ end)()
 ]]
 
 local instRun = cloneref(game:GetService('RunService'))
-local instLoot
+local instLoot, instItems
 local instReady = pcall(function()
 	local pkg = cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES.Systems.Gameplay
 	instLoot = require(pkg.LootSystem.SystemPackage.LootClientService)
 end)
+pcall(function()
+	instItems = require(cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES.Systems.Gameplay.InventorySystem.SystemPackage.ItemConfig)
+end)
 
-local InstantLoot, PerTick, TakeAll, NeedSpace
+local InstantLoot, PerTick, TakeAll, NeedSpace, WhichLoot, Announce
+local announceBag, announceAt = {}, 0
+
+local function categoryOf(itemId)
+	if not instItems then return nil end
+	local ok, cat = pcall(instItems.categoryOf, itemId)
+	return ok and cat or nil
+end
+
+local function instCategory(entry)
+	return entry.category or categoryOf(entry.itemId or entry.id)
+end
+
+-- Which listed items are worth asking for. 'Game Filter' is the game's own answer: the entry's `auto`
+-- flag is LootNeed.evaluate run against your Pickup menu and auto-pickup settings, the same test the
+-- server's auto-pickup uses, so this takes exactly what the game would have taken, just sooner.
+local function instWants(entry)
+	local mode = WhichLoot.Value
+	if mode == 'Game Filter' then
+		return entry.auto == true
+	elseif mode == 'Everything' then
+		return true
+	elseif mode == 'Ammo' then
+		return instCategory(entry) == 'Ammo'
+	elseif mode == 'Healing' then
+		local cat = instCategory(entry)
+		return cat == 'Heal' or cat == 'Boost'
+	elseif mode == 'Loot Filter' then
+		local rule = shared.__kobaltLootShouldTake
+		return rule == nil or rule(entry)
+	end
+	return true
+end
 local askedAt, takenAt = {}, {}
 local RETRY = 0.4
 
@@ -6578,7 +6620,7 @@ local function instTick()
 			if budget <= 0 then break end
 			local uid = entry.uid
 			-- canTake is how many the bag can hold; 0 would only be refused, so do not ask.
-			if uid and now - (askedAt[uid] or 0) >= RETRY and (not NeedSpace.Enabled or (entry.canTake or 1) > 0) then
+			if uid and now - (askedAt[uid] or 0) >= RETRY and (not NeedSpace.Enabled or (entry.canTake or 1) > 0) and instWants(entry) then
 				askedAt[uid] = now
 				budget -= 1
 				pcall(instLoot.pickUp, uid)
@@ -6623,6 +6665,23 @@ InstantLoot = vape.Categories.Utility:CreateModule({
 				vape:CreateNotification('Instant Loot', 'Loot system not found', 5, 'warning')
 				return
 			end
+			-- Picked fires when the game sees a requested item's count drop, which is also what plays its
+			-- own pickup sound and feed line; this only adds the Vape notification.
+			if instLoot.Picked and instLoot.Picked.Connect then
+				InstantLoot:Clean(instLoot.Picked:Connect(function(view)
+					if not (Announce.Enabled and type(view) == 'table') then return end
+					local id = tostring(view.itemId or view.id or '?')
+					announceBag[id] = (announceBag[id] or 0) + (tonumber(view.count) or 1)
+					if os.clock() - announceAt < 0.6 then return end
+					announceAt = os.clock()
+					task.delay(0.6, function()
+						local parts = {}
+						for item, n in announceBag do parts[#parts + 1] = item .. ' x' .. n end
+						table.clear(announceBag)
+						if #parts > 0 then vape:CreateNotification('Instant Loot', table.concat(parts, ', '), 2) end
+					end)
+				end))
+			end
 			InstantLoot:Clean(instRun.Heartbeat:Connect(function()
 				local ok, err = pcall(instTick)
 				if not ok then warn('[KOBALT] Instant Loot: ' .. tostring(err)) end
@@ -6633,6 +6692,15 @@ InstantLoot = vape.Categories.Utility:CreateModule({
 		end
 	end,
 	Tooltip = 'Picks up loot in reach the moment it is listed, while moving. Same pickup request the interact key sends'
+})
+WhichLoot = InstantLoot:CreateDropdown({
+	Name = 'Items',
+	List = {'Game Filter', 'Everything', 'Ammo', 'Healing', 'Loot Filter'},
+	Tooltip = "Game Filter takes what your Pickup / Auto-Pickup settings would auto-take. Loot Filter uses that module's rules"
+})
+Announce = InstantLoot:CreateToggle({
+	Name = 'Notify',
+	Tooltip = 'A Vape notification listing what was picked up (the game already plays its own sound and feed line)'
 })
 PerTick = InstantLoot:CreateSlider({
 	Name = 'Items Per Tick',
@@ -6651,6 +6719,304 @@ TakeAll = InstantLoot:CreateToggle({
 	Default = true,
 	Tooltip = 'Takes everything from a box the moment it opens'
 })
+end)()
+-- ===== Utility/OpenAura.lua =====
+;(function()
+
+--[[
+	Open Aura (KOBALT). Opens every door within reach as you approach.
+
+	The game opens a door when you press interact on it: DoorClientService.toggle(door) sends the
+	DoorAction remote with the door model. Doors are models tagged "Door" with an `Open` attribute, a
+	`Hinge` and a `Leaf`. This calls that same toggle for each closed door within reach, so the server
+	sees the request the interact key would send, only without aiming at the door first. A door is
+	asked at most every 0.8 s, and never while you are in a state the game itself refuses to operate
+	doors in (dead, in a vehicle, carried, deploying, knocked).
+]]
+
+local auraTags = cloneref(game:GetService('CollectionService'))
+local auraRun = cloneref(game:GetService('RunService'))
+local auraDoors
+local auraReady = pcall(function()
+	auraDoors = require(cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES.Systems.Gameplay.DoorSystem.SystemPackage.DoorClientService)
+end)
+
+local OpenAura, AuraRange, CloseBehind, SkipLocked
+local askedDoor = setmetatable({}, {__mode = 'k'})
+local openedByUs = setmetatable({}, {__mode = 'k'})
+local AURA_RETRY = 0.8
+
+local function canOperate(char)
+	return char:GetAttribute('Knocked') ~= true
+		and char:GetAttribute('Deploy') == nil
+		and char:GetAttribute('InVehicle') ~= true
+		and char:GetAttribute('Carried') ~= true
+end
+
+-- Nearest of the leaf and the hinge: a door is reached from either side of its swing.
+local function doorDistance(door, from)
+	local hinge = door:FindFirstChild('Hinge') or door.PrimaryPart
+	local leaf = door:FindFirstChild('Leaf')
+	if not (hinge and leaf and hinge:IsA('BasePart') and leaf:IsA('BasePart')) then return nil end
+	return math.min((hinge.Position - from).Magnitude, (leaf.Position - from).Magnitude)
+end
+
+local function auraTick()
+	if not (auraReady and alive() and entitylib.isAlive) then return end
+	local ent = entitylib.character
+	local char = ent.Character
+	if not (char and canOperate(char)) then return end
+	local from = ent.RootPart.Position
+	local now = os.clock()
+	local range = AuraRange.Value
+
+	for _, door in auraTags:GetTagged('Door') do
+		if not door:IsA('Model') or not door:IsDescendantOf(workspace) then continue end
+		local distance = doorDistance(door, from)
+		if not distance then continue end
+		local isOpen = door:GetAttribute('Open') == true
+		if now - (askedDoor[door] or 0) < AURA_RETRY then continue end
+
+		if not isOpen then
+			if distance <= range and not (SkipLocked.Enabled and door:GetAttribute('Locked') == true) then
+				askedDoor[door] = now
+				openedByUs[door] = true
+				pcall(auraDoors.toggle, door)
+			end
+		elseif CloseBehind.Enabled and openedByUs[door] and distance > range + 3 then
+			-- Only doors this opened are closed again, never one somebody else left open.
+			askedDoor[door] = now
+			openedByUs[door] = nil
+			pcall(auraDoors.toggle, door)
+		end
+	end
+end
+
+OpenAura = vape.Categories.Utility:CreateModule({
+	Name = 'Open Aura',
+	Function = function(callback)
+		if callback then
+			if not auraReady then
+				vape:CreateNotification('Open Aura', 'Door system not found', 5, 'warning')
+				return
+			end
+			OpenAura:Clean(auraRun.Heartbeat:Connect(function()
+				local ok, err = pcall(auraTick)
+				if not ok then warn('[KOBALT] Open Aura: ' .. tostring(err)) end
+			end))
+		else
+			table.clear(askedDoor)
+			table.clear(openedByUs)
+		end
+	end,
+	Tooltip = 'Opens doors near you without aiming at them. Sends the same door request the interact key sends'
+})
+AuraRange = OpenAura:CreateSlider({
+	Name = 'Door Reach',
+	Min = 2,
+	Max = 12,
+	Default = 6,
+	Decimal = 10,
+	Suffix = 'studs',
+	Tooltip = 'The server checks distance itself; far doors may be refused'
+})
+CloseBehind = OpenAura:CreateToggle({
+	Name = 'Close Behind',
+	Tooltip = 'Closes the doors this opened once you walk away'
+})
+SkipLocked = OpenAura:CreateToggle({
+	Name = 'Skip Locked',
+	Default = true
+})
+end)()
+-- ===== Combat/AutoReload.lua =====
+;(function()
+
+--[[
+	Auto Reload (KOBALT). Reloads when the magazine runs low, before it is empty.
+
+	The game only auto-reloads at zero (WeaponClientService.autoReload). This calls the game's own
+	reload() once the mag is at or under Reload At, so a reload is never the thing that costs you the
+	next fight. It sends the same Reload request the R key sends, and only when the game would accept
+	one: a gun in hand, reserve ammo left, mag not full, not already reloading, not mid equip.
+
+	Ammo and reload time are the server's: WeaponState carries the real ammo count back and ends the
+	reload on the server's clock (WeaponClientService:3746-3758). That is why there is no infinite
+	ammo or faster reload here: the client count is a mirror and the reload ends when the server says.
+]]
+
+local reloadRun = cloneref(game:GetService('RunService'))
+local reloadSvc
+local reloadReady = pcall(function()
+	reloadSvc = require(cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES.Systems.Gameplay.WeaponSystem.SystemPackage.WeaponClientService)
+end)
+
+local AutoReload, ReloadAt, IdleFirst
+local reloadTried, idleSince = 0, os.clock()
+
+local function reloadTick()
+	if not (reloadReady and alive() and entitylib.isAlive) then return end
+	local now = os.clock()
+	local okState, state = pcall(reloadSvc.getState)
+	if not (okState and type(state) == 'table' and state.isGun) then return end
+	local mag = state.magSize
+	if type(mag) ~= 'number' or mag <= 0 then return end
+	if state.reloading or state.equipping then return end
+	if (state.reserve or 0) <= 0 or state.ammo >= mag then return end
+	if now - reloadTried < 1 then return end
+
+	-- Holding fire keeps the clock at zero: wait for a gap rather than reload mid-burst.
+	local okFire, firing = pcall(reloadSvc.isFiring)
+	local okWant, wants = pcall(reloadSvc.wantsFire)
+	if (okFire and firing) or (okWant and wants) then
+		idleSince = now
+	end
+	if IdleFirst.Enabled and now - idleSince < 0.35 then return end
+
+	if state.ammo <= math.ceil(mag * ReloadAt.Value / 100) then
+		reloadTried = now
+		pcall(reloadSvc.reload)
+	end
+end
+
+AutoReload = vape.Categories.Combat:CreateModule({
+	Name = 'Auto Reload',
+	Function = function(callback)
+		if callback then
+			if not reloadReady then
+				vape:CreateNotification('Auto Reload', 'Weapon system not found', 5, 'warning')
+				return
+			end
+			AutoReload:Clean(reloadRun.Heartbeat:Connect(function()
+				local ok, err = pcall(reloadTick)
+				if not ok then warn('[KOBALT] Auto Reload: ' .. tostring(err)) end
+			end))
+		end
+	end,
+	Tooltip = 'Reloads when the magazine is low instead of waiting until it is empty'
+})
+ReloadAt = AutoReload:CreateSlider({
+	Name = 'Reload At',
+	Min = 0,
+	Max = 90,
+	Default = 25,
+	Suffix = '% of mag',
+	Tooltip = 'Reloads once the magazine is at or under this share of its size'
+})
+IdleFirst = AutoReload:CreateToggle({
+	Name = 'Wait For A Pause',
+	Default = true,
+	Tooltip = 'Does not reload while you are still holding fire'
+})
+end)()
+-- ===== Blatant/VehicleSpeed.lua =====
+;(function()
+
+--[[
+	Vehicle Speed (KOBALT). Raises the top speed and acceleration of the vehicle you are driving.
+
+	Driving is simulated on your client (the physics pass reads `phys.cfg.TopSpeed`, `BoostSpeed` and
+	`Accel` every pass), so changing the physics object's config is what moves the car. It runs only
+	while you are in the driver seat and puts the stock numbers back the moment you leave, switch it
+	off, or switch vehicles.
+
+	The server watches vehicles too (VehicleConfig.AntiCheat: SpeedTolerance 1.45 times the vehicle's
+	top speed plus 15 slack, 3 strikes, Teleport 60). The Speed slider therefore stops at 1.35.
+]]
+
+local carRun = cloneref(game:GetService('RunService'))
+local carService
+local carReady = pcall(function()
+	carService = require(cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES.Systems.Gameplay.VehicleSystem.SystemPackage.VehicleClientService)
+end)
+
+local VehicleSpeed, CarTop, CarAccel
+local CAR_KEYS = {'TopSpeed', 'BoostSpeed', 'Accel'}
+-- Held in shared: a reinject would otherwise snapshot a config that is still boosted.
+local carStock = shared.__kobaltVehicleStock
+if not carStock then
+	carStock = setmetatable({}, {__mode = 'k'})
+	shared.__kobaltVehicleStock = carStock
+end
+local carTouched = {}
+
+local function carRestore()
+	for cfg in carTouched do
+		local stock = carStock[cfg]
+		if stock then
+			for _, key in CAR_KEYS do
+				if stock[key] ~= nil then cfg[key] = stock[key] end
+			end
+		end
+	end
+	table.clear(carTouched)
+end
+
+local function carTick()
+	if not (carReady and alive()) then return end
+	local driving = false
+	local okSeat, vehicle = pcall(carService.getVehicle)
+	if okSeat and vehicle and carService.isDriver() then
+		local okPhys, phys = pcall(carService.getPhysics, vehicle)
+		local cfg = okPhys and phys and phys.cfg
+		if type(cfg) == 'table' then
+			driving = true
+			-- A different vehicle than last frame: the previous one goes back to stock first.
+			if next(carTouched) and not carTouched[cfg] then carRestore() end
+			local stock = carStock[cfg]
+			if not stock then
+				stock = {}
+				for _, key in CAR_KEYS do stock[key] = cfg[key] end
+				carStock[cfg] = stock
+			end
+			for _, key in CAR_KEYS do
+				if type(stock[key]) == 'number' then
+					cfg[key] = stock[key] * (key == 'Accel' and CarAccel.Value or CarTop.Value)
+				end
+			end
+			carTouched[cfg] = true
+		end
+	end
+	if not driving and next(carTouched) then carRestore() end
+end
+
+VehicleSpeed = vape.Categories.Blatant:CreateModule({
+	Name = 'Vehicle Speed',
+	Function = function(callback)
+		if callback then
+			if not carReady then
+				vape:CreateNotification('Vehicle Speed', 'Vehicle system not found', 5, 'warning')
+				return
+			end
+			VehicleSpeed:Clean(carRun.Heartbeat:Connect(function()
+				local ok, err = pcall(carTick)
+				if not ok then warn('[KOBALT] Vehicle Speed: ' .. tostring(err)) end
+			end))
+		else
+			carRestore()
+		end
+	end,
+	Tooltip = 'Faster vehicle while you are driving. Does nothing on foot'
+})
+CarTop = VehicleSpeed:CreateSlider({
+	Name = 'Speed',
+	Min = 1,
+	Max = 1.35,
+	Default = 1.15,
+	Decimal = 100,
+	Suffix = 'x',
+	Tooltip = 'Top speed and turbo speed. The server allows about 1.45x plus slack before it counts strikes'
+})
+CarAccel = VehicleSpeed:CreateSlider({
+	Name = 'Acceleration',
+	Min = 1,
+	Max = 2.5,
+	Default = 1.3,
+	Decimal = 100,
+	Suffix = 'x'
+})
+
+vape:Clean(carRestore)
 end)()
 ]==========]
 	gameScript = kobaltBuild
