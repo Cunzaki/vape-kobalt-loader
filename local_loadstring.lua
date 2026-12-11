@@ -314,6 +314,446 @@ shared.vape = vape
 
 loadstring(universal, 'universal')()
 
+-- Legit menu: Skybox (named skies in a dropdown) and Lighting (presets + full control). They replace the
+-- stock Atmosphere and TimeChanger, which made you type six texture ids and had no presets.
+--
+-- Both hold their values every frame instead of setting them once: games (KOBALT included) rewrite
+-- lighting when they apply their own presets. While a property is held, a value the game writes is
+-- remembered, so switching off hands back the game's latest value rather than the one from before.
+do
+	local ok, err = pcall(function()
+		if not (vape.Legit and vape.Legit.CreateModule) then return end
+		local cloneref = cloneref or function(obj) return obj end
+		local lighting = cloneref(game:GetService('Lighting'))
+		local runService = cloneref(game:GetService('RunService'))
+		for _, name in {'Atmosphere', 'TimeChanger'} do
+			vape:Remove(name)
+		end
+
+		local function newHolder()
+			local rec = setmetatable({}, {__mode = 'k'})
+			local holder = {}
+			function holder.set(obj, prop, value)
+				local r = rec[obj]
+				if not r then
+					r = {saved = {}, written = {}, want = {}}
+					rec[obj] = r
+				end
+				local cur = obj[prop]
+				if r.written[prop] == nil or cur ~= r.written[prop] then
+					-- First touch, or the game wrote it since our last write: that is the value to hand back.
+					r.saved[prop] = cur
+				elseif r.want[prop] == value then
+					return
+				end
+				r.want[prop] = value
+				obj[prop] = value
+				r.written[prop] = obj[prop]
+			end
+			function holder.releaseAll()
+				for obj, r in rec do
+					for prop, value in r.saved do
+						-- Only undo what is still ours; a later write by the game stands.
+						if obj[prop] == r.written[prop] then
+							pcall(function() obj[prop] = value end)
+						end
+					end
+				end
+				table.clear(rec)
+			end
+			return holder
+		end
+
+		local function hsv(opt)
+			return Color3.fromHSV(opt.Hue, opt.Sat, opt.Value)
+		end
+
+		-- ── Skybox ────────────────────────────────────────────────────────────────────────────────
+		-- Faces in order Bk, Dn, Ft, Lf, Rt, Up.
+		local FACES = {'SkyboxBk', 'SkyboxDn', 'SkyboxFt', 'SkyboxLf', 'SkyboxRt', 'SkyboxUp'}
+		local SKIES = {
+			{'Purple Nebula', {159454299, 159454296, 159454293, 159454286, 159454300, 159454288}},
+			{'Galaxy', {92464172, 92464250, 92464217, 92464234, 92464189, 92464157}},
+			{'Night Sky', {12064107, 12064152, 12064121, 12063984, 12064115, 12064131}},
+			{'Aesthetic Night', {1045964490, 1045964368, 1045964655, 1045964655, 1045964655, 1045962969}},
+			{'Neptune', {218955819, 218953419, 218954524, 218958493, 218957134, 218950090}},
+			{'Redshift', {401664839, 401664862, 401664960, 401664881, 401664901, 401664936}},
+			{'Pink Daylight', {271042516, 271077243, 271042556, 271042310, 271042467, 271077958}},
+			{'Morning Glow', {1417494030, 1417494146, 1417494253, 1417494402, 1417494499, 1417494643}},
+			{'Elegant Morning', {153767241, 153767216, 153767266, 153767200, 153767231, 153767288}},
+			{'Fade Blue', {153695414, 153695352, 153695452, 153695320, 153695383, 153695471}},
+			{'Setting Sun', {626460377, 626460216, 626460513, 626473032, 626458639, 626460625}},
+			{'Sunset', {323494035, 323494368, 323494130, 323494252, 323494067, 323493360}},
+			{'Tropic', {169210090, 169210108, 169210121, 169210133, 169210143, 169210149}},
+			{'Shaders Sky', {196263721, 196263643, 196263721, 196263721, 196263721, 196263782}}
+		}
+		local skyIds, skyNames = {}, {}
+		for _, entry in SKIES do
+			skyIds[entry[1]] = entry[2]
+			table.insert(skyNames, entry[1])
+		end
+		table.insert(skyNames, 'Custom')
+
+		local Skybox, SkyChoice, CustomId, HideBodies, StarCount, SunSize, MoonSize, SkyRotation
+		local skyHold = newHolder()
+		local ownSky
+
+		local function skyFaces()
+			if SkyChoice.Value == 'Custom' then
+				local id = tostring(CustomId.Value):match('%d+')
+				return id and {id, id, id, id, id, id} or nil
+			end
+			return skyIds[SkyChoice.Value]
+		end
+
+		local function applySky()
+			local faces = skyFaces()
+			local found = false
+			for _, sky in lighting:GetChildren() do
+				if sky:IsA('Sky') then
+					found = true
+					if faces then
+						for i, face in FACES do
+							skyHold.set(sky, face, 'rbxassetid://' .. faces[i])
+						end
+					end
+					skyHold.set(sky, 'CelestialBodiesShown', not HideBodies.Enabled)
+					skyHold.set(sky, 'StarCount', StarCount.Value)
+					skyHold.set(sky, 'SunAngularSize', SunSize.Value)
+					skyHold.set(sky, 'MoonAngularSize', MoonSize.Value)
+					skyHold.set(sky, 'SkyboxOrientation', Vector3.new(0, SkyRotation.Value, 0))
+				end
+			end
+			if not found then
+				ownSky = Instance.new('Sky')
+				ownSky.Parent = lighting
+			end
+		end
+
+		Skybox = vape.Legit:CreateModule({
+			Name = 'Skybox',
+			Function = function(callback)
+				if callback then
+					Skybox:Clean(runService.RenderStepped:Connect(applySky))
+				else
+					skyHold.releaseAll()
+					if ownSky then
+						ownSky:Destroy()
+						ownSky = nil
+					end
+				end
+			end,
+			Tooltip = 'Swap the sky for one from the list (client side only)'
+		})
+		SkyChoice = Skybox:CreateDropdown({
+			Name = 'Sky',
+			List = skyNames,
+			Function = function(val)
+				CustomId.Object.Visible = val == 'Custom'
+			end
+		})
+		CustomId = Skybox:CreateTextBox({
+			Name = 'Custom ID',
+			Placeholder = 'image id (num only)',
+			Darker = true,
+			Visible = false,
+			Tooltip = 'One image id used on all six faces'
+		})
+		HideBodies = Skybox:CreateToggle({
+			Name = 'Hide Sun & Moon',
+			Tooltip = 'Turns off the sun, moon and stars drawn over the sky'
+		})
+		StarCount = Skybox:CreateSlider({Name = 'Star Count', Min = 0, Max = 5000, Default = 3000})
+		SunSize = Skybox:CreateSlider({Name = 'Sun Size', Min = 0, Max = 60, Default = 21})
+		MoonSize = Skybox:CreateSlider({Name = 'Moon Size', Min = 0, Max = 60, Default = 11})
+		SkyRotation = Skybox:CreateSlider({Name = 'Rotation', Min = 0, Max = 360, Default = 0, Suffix = 'deg'})
+
+		-- ── Lighting ──────────────────────────────────────────────────────────────────────────────
+		local function rgb(r, g, b) return Color3.fromRGB(r, g, b) end
+		-- Every preset sets every field, so picking one never leaves values from the previous one behind.
+		local PRESETS = {
+			Day = {time = 14, bright = 3, exposure = 0, ambient = rgb(70, 70, 75), outdoor = rgb(128, 128, 132), shadows = true, fogEnd = 10000, fogColor = rgb(192, 200, 210),
+				density = 0.3, haze = 0, glare = 0, atmoColor = rgb(199, 205, 215), decay = rgb(106, 112, 125),
+				ccBright = 0, contrast = 0.05, saturation = 0.05, tint = rgb(255, 255, 255), bloom = 0.4, bloomSize = 24, bloomThreshold = 2, rays = 0.05, raysSpread = 0.5},
+			['Golden Hour'] = {time = 17.6, bright = 2.5, exposure = 0.2, ambient = rgb(90, 70, 50), outdoor = rgb(180, 130, 90), shadows = true, fogEnd = 10000, fogColor = rgb(255, 190, 130),
+				density = 0.35, haze = 1.5, glare = 0.6, atmoColor = rgb(255, 200, 150), decay = rgb(200, 120, 80),
+				ccBright = 0.02, contrast = 0.1, saturation = 0.15, tint = rgb(255, 235, 210), bloom = 0.8, bloomSize = 30, bloomThreshold = 1.6, rays = 0.15, raysSpread = 0.6},
+			Sunset = {time = 18.3, bright = 1.8, exposure = 0, ambient = rgb(80, 50, 60), outdoor = rgb(170, 100, 90), shadows = true, fogEnd = 10000, fogColor = rgb(255, 140, 100),
+				density = 0.4, haze = 2, glare = 1, atmoColor = rgb(255, 160, 120), decay = rgb(150, 70, 90),
+				ccBright = 0, contrast = 0.15, saturation = 0.2, tint = rgb(255, 220, 200), bloom = 1, bloomSize = 32, bloomThreshold = 1.4, rays = 0.2, raysSpread = 0.7},
+			Night = {time = 0, bright = 1, exposure = 0.3, ambient = rgb(40, 45, 70), outdoor = rgb(60, 70, 110), shadows = true, fogEnd = 10000, fogColor = rgb(20, 25, 45),
+				density = 0.3, haze = 0.5, glare = 0, atmoColor = rgb(60, 70, 110), decay = rgb(30, 30, 60),
+				ccBright = 0, contrast = 0.1, saturation = -0.1, tint = rgb(200, 210, 255), bloom = 0.6, bloomSize = 24, bloomThreshold = 1.8, rays = 0, raysSpread = 0},
+			Midnight = {time = 0, bright = 0.5, exposure = -0.3, ambient = rgb(20, 20, 35), outdoor = rgb(35, 35, 60), shadows = true, fogEnd = 10000, fogColor = rgb(10, 10, 20),
+				density = 0.4, haze = 1, glare = 0, atmoColor = rgb(40, 45, 80), decay = rgb(15, 15, 35),
+				ccBright = -0.05, contrast = 0.2, saturation = -0.2, tint = rgb(180, 190, 255), bloom = 0.5, bloomSize = 24, bloomThreshold = 1.8, rays = 0, raysSpread = 0},
+			Overcast = {time = 13, bright = 1.5, exposure = 0, ambient = rgb(100, 100, 105), outdoor = rgb(140, 140, 145), shadows = true, fogEnd = 10000, fogColor = rgb(170, 175, 180),
+				density = 0.45, haze = 2.5, glare = 0, atmoColor = rgb(190, 195, 200), decay = rgb(150, 155, 160),
+				ccBright = 0, contrast = 0, saturation = -0.25, tint = rgb(235, 240, 245), bloom = 0.2, bloomSize = 24, bloomThreshold = 2, rays = 0, raysSpread = 0},
+			Foggy = {time = 10, bright = 1.5, exposure = 0, ambient = rgb(110, 110, 115), outdoor = rgb(150, 150, 155), shadows = false, fogEnd = 400, fogColor = rgb(200, 200, 205),
+				density = 0.6, haze = 3, glare = 0, atmoColor = rgb(205, 205, 210), decay = rgb(170, 170, 175),
+				ccBright = 0, contrast = -0.05, saturation = -0.3, tint = rgb(240, 240, 245), bloom = 0.2, bloomSize = 24, bloomThreshold = 2, rays = 0, raysSpread = 0},
+			Neon = {time = 0, bright = 2, exposure = 0.5, ambient = rgb(120, 0, 160), outdoor = rgb(0, 140, 255), shadows = true, fogEnd = 10000, fogColor = rgb(60, 0, 120),
+				density = 0.3, haze = 1, glare = 2, atmoColor = rgb(180, 80, 255), decay = rgb(0, 120, 255),
+				ccBright = 0.05, contrast = 0.3, saturation = 0.5, tint = rgb(255, 220, 255), bloom = 1.5, bloomSize = 40, bloomThreshold = 0.9, rays = 0.1, raysSpread = 0.5},
+			Vibrant = {time = 13, bright = 3, exposure = 0.1, ambient = rgb(100, 100, 100), outdoor = rgb(150, 150, 150), shadows = true, fogEnd = 10000, fogColor = rgb(190, 210, 255),
+				density = 0.25, haze = 0, glare = 0, atmoColor = rgb(200, 215, 255), decay = rgb(110, 120, 140),
+				ccBright = 0.05, contrast = 0.2, saturation = 0.5, tint = rgb(255, 255, 255), bloom = 0.6, bloomSize = 24, bloomThreshold = 1.8, rays = 0.08, raysSpread = 0.5},
+			Cinematic = {time = 16, bright = 2, exposure = -0.1, ambient = rgb(60, 60, 70), outdoor = rgb(110, 110, 125), shadows = true, fogEnd = 10000, fogColor = rgb(150, 140, 130),
+				density = 0.35, haze = 1, glare = 0.3, atmoColor = rgb(210, 195, 180), decay = rgb(90, 95, 115),
+				ccBright = -0.03, contrast = 0.25, saturation = -0.15, tint = rgb(255, 240, 225), bloom = 0.7, bloomSize = 28, bloomThreshold = 1.5, rays = 0.1, raysSpread = 0.5},
+			['Clear Vision'] = {time = 12, bright = 2, exposure = 0, ambient = rgb(150, 150, 150), outdoor = rgb(150, 150, 150), shadows = false, fogEnd = 10000, fogColor = rgb(200, 200, 200),
+				density = 0, haze = 0, glare = 0, atmoColor = rgb(200, 200, 200), decay = rgb(200, 200, 200),
+				ccBright = 0, contrast = 0.05, saturation = 0, tint = rgb(255, 255, 255), bloom = 0, bloomSize = 24, bloomThreshold = 2, rays = 0, raysSpread = 0}
+		}
+		local PRESET_ORDER = {'Custom', 'Day', 'Golden Hour', 'Sunset', 'Night', 'Midnight', 'Overcast', 'Foggy', 'Neon', 'Vibrant', 'Cinematic', 'Clear Vision'}
+
+		local Lighting, Preset, DisableGame
+		local groups, fields = {}, {}
+		local lightHold = newHolder()
+		local own = {}
+		local applyingPreset = false
+
+		local function markCustom()
+			-- A hand-moved slider no longer matches the preset name. Skipped while a profile loads.
+			if applyingPreset or not vape.Loaded or not Preset or Preset.Value == 'Custom' then return end
+			applyingPreset = true
+			Preset:SetValue('Custom')
+			applyingPreset = false
+		end
+
+		local function ownEffect(class)
+			local obj = own[class]
+			if not (obj and obj.Parent) then
+				obj = Instance.new(class)
+				obj.Name = 'VapeLighting' .. class
+				obj.Parent = lighting
+				own[class] = obj
+			end
+			return obj
+		end
+
+		local function dropOwn(class)
+			if own[class] then
+				own[class]:Destroy()
+				own[class] = nil
+			end
+		end
+
+		local function put(obj, prop, value)
+			if obj[prop] ~= value then obj[prop] = value end
+		end
+
+		local function applyLighting()
+			local f = fields
+			if groups.light.Enabled then
+				lightHold.set(lighting, 'ClockTime', f.time.Value)
+				lightHold.set(lighting, 'Brightness', f.bright.Value)
+				lightHold.set(lighting, 'ExposureCompensation', f.exposure.Value)
+				lightHold.set(lighting, 'Ambient', hsv(f.ambient))
+				lightHold.set(lighting, 'OutdoorAmbient', hsv(f.outdoor))
+				lightHold.set(lighting, 'GlobalShadows', f.shadows.Enabled)
+				lightHold.set(lighting, 'FogEnd', f.fogEnd.Value)
+				lightHold.set(lighting, 'FogColor', hsv(f.fogColor))
+			end
+			if groups.atmo.Enabled then
+				local found = false
+				for _, atmo in lighting:GetChildren() do
+					if atmo:IsA('Atmosphere') then
+						found = true
+						lightHold.set(atmo, 'Density', f.density.Value)
+						lightHold.set(atmo, 'Haze', f.haze.Value)
+						lightHold.set(atmo, 'Glare', f.glare.Value)
+						lightHold.set(atmo, 'Color', hsv(f.atmoColor))
+						lightHold.set(atmo, 'Decay', hsv(f.decay))
+					end
+				end
+				if not found then ownEffect('Atmosphere') end
+			end
+			if groups.cc.Enabled then
+				local cc = ownEffect('ColorCorrectionEffect')
+				put(cc, 'Brightness', f.ccBright.Value)
+				put(cc, 'Contrast', f.contrast.Value)
+				put(cc, 'Saturation', f.saturation.Value)
+				put(cc, 'TintColor', hsv(f.tint))
+			end
+			if groups.bloom.Enabled then
+				local bloom = ownEffect('BloomEffect')
+				put(bloom, 'Intensity', f.bloom.Value)
+				put(bloom, 'Size', f.bloomSize.Value)
+				put(bloom, 'Threshold', f.bloomThreshold.Value)
+			end
+			if groups.rays.Enabled then
+				local rays = ownEffect('SunRaysEffect')
+				put(rays, 'Intensity', f.rays.Value)
+				put(rays, 'Spread', f.raysSpread.Value)
+			end
+			if DisableGame.Enabled then
+				local camera = workspace.CurrentCamera
+				for _, parent in {lighting, camera} do
+					if parent then
+						for _, effect in parent:GetChildren() do
+							if effect:IsA('PostEffect') and own[effect.ClassName] ~= effect then
+								lightHold.set(effect, 'Enabled', false)
+							end
+						end
+					end
+				end
+			end
+		end
+
+		local function releaseLighting()
+			lightHold.releaseAll()
+			for class in own do
+				dropOwn(class)
+			end
+		end
+
+		Lighting = vape.Legit:CreateModule({
+			Name = 'Lighting',
+			Function = function(callback)
+				if callback then
+					Lighting:Clean(runService.RenderStepped:Connect(applyLighting))
+				else
+					releaseLighting()
+				end
+			end,
+			Tooltip = 'Lighting presets plus time, ambient, atmosphere, color correction, bloom and sun rays (client side only)'
+		})
+
+		local function applyPreset(name)
+			local preset = PRESETS[name]
+			if not preset then return end
+			applyingPreset = true
+			for key, value in preset do
+				local opt = fields[key]
+				if opt then
+					if typeof(value) == 'Color3' then
+						local h, s, v = value:ToHSV()
+						opt:SetValue(h, s, v, 1)
+					elseif type(value) == 'boolean' then
+						if opt.Enabled ~= value then opt:Toggle() end
+					else
+						opt:SetValue(value, nil, true)
+					end
+				end
+			end
+			applyingPreset = false
+		end
+
+		Preset = Lighting:CreateDropdown({
+			Name = 'Preset',
+			List = PRESET_ORDER,
+			Function = function(val, isClick)
+				-- Only a click applies a preset: on profile load the sliders already hold the saved values.
+				if isClick and not applyingPreset then applyPreset(val) end
+			end,
+			Tooltip = 'Fills every setting below; tweak anything afterwards'
+		})
+
+		local groupMembers = {}
+		local function group(key, name, tooltip)
+			groupMembers[key] = {}
+			groups[key] = Lighting:CreateToggle({
+				Name = name,
+				Default = true,
+				Function = function(on)
+					for _, opt in groupMembers[key] do
+						opt.Object.Visible = on
+					end
+					-- Hand back whatever this group was holding; the rest is re-held next frame.
+					lightHold.releaseAll()
+					if not on then
+						if key == 'cc' then dropOwn('ColorCorrectionEffect') end
+						if key == 'bloom' then dropOwn('BloomEffect') end
+						if key == 'rays' then dropOwn('SunRaysEffect') end
+						if key == 'atmo' then dropOwn('Atmosphere') end
+					end
+				end,
+				Tooltip = tooltip
+			})
+		end
+		local function slider(groupKey, key, name, min, max, default, decimal, tooltip)
+			local opt = Lighting:CreateSlider({
+				Name = name,
+				Min = min,
+				Max = max,
+				Default = default,
+				Decimal = decimal,
+				Darker = true,
+				Function = markCustom,
+				Tooltip = tooltip
+			})
+			fields[key] = opt
+			table.insert(groupMembers[groupKey], opt)
+		end
+		local function colour(groupKey, key, name, default)
+			local h, s, v = default:ToHSV()
+			local opt = Lighting:CreateColorSlider({
+				Name = name,
+				DefaultHue = h,
+				DefaultSat = s,
+				DefaultValue = v,
+				Darker = true,
+				Function = markCustom
+			})
+			fields[key] = opt
+			table.insert(groupMembers[groupKey], opt)
+		end
+		local day = PRESETS.Day
+
+		group('light', 'Time & Light', 'Time of day, brightness, ambient light, shadows and fog')
+		slider('light', 'time', 'Time of Day', 0, 24, day.time, 10)
+		slider('light', 'bright', 'Brightness', 0, 10, day.bright, 10)
+		slider('light', 'exposure', 'Exposure', -3, 3, day.exposure, 10)
+		colour('light', 'ambient', 'Ambient', day.ambient)
+		colour('light', 'outdoor', 'Outdoor Ambient', day.outdoor)
+		fields.shadows = Lighting:CreateToggle({Name = 'Shadows', Default = true, Darker = true, Function = markCustom})
+		table.insert(groupMembers.light, fields.shadows)
+		slider('light', 'fogEnd', 'Fog End', 50, 10000, day.fogEnd, 1, 'Only shows when no Atmosphere is present: Atmosphere replaces fog')
+		colour('light', 'fogColor', 'Fog Color', day.fogColor)
+
+		group('atmo', 'Atmosphere', 'Air density, haze and glare')
+		slider('atmo', 'density', 'Density', 0, 1, day.density, 100)
+		slider('atmo', 'haze', 'Haze', 0, 3, day.haze, 100)
+		slider('atmo', 'glare', 'Glare', 0, 3, day.glare, 100)
+		colour('atmo', 'atmoColor', 'Air Color', day.atmoColor)
+		colour('atmo', 'decay', 'Decay', day.decay)
+
+		group('cc', 'Color Correction', 'Saturation, contrast and tint over the whole screen')
+		slider('cc', 'saturation', 'Saturation', -1, 2, day.saturation, 100)
+		slider('cc', 'contrast', 'Contrast', -1, 1, day.contrast, 100)
+		slider('cc', 'ccBright', 'Color Brightness', -0.5, 0.5, day.ccBright, 100)
+		colour('cc', 'tint', 'Tint', day.tint)
+
+		group('bloom', 'Bloom', 'Glow around bright surfaces')
+		slider('bloom', 'bloom', 'Bloom Intensity', 0, 3, day.bloom, 100)
+		slider('bloom', 'bloomSize', 'Bloom Size', 0, 56, day.bloomSize, 1)
+		slider('bloom', 'bloomThreshold', 'Bloom Threshold', 0, 4, day.bloomThreshold, 100)
+
+		group('rays', 'Sun Rays', 'Light shafts from the sun')
+		slider('rays', 'rays', 'Rays Intensity', 0, 1, day.rays, 100)
+		slider('rays', 'raysSpread', 'Rays Spread', 0, 1, day.raysSpread, 100)
+
+		DisableGame = Lighting:CreateToggle({
+			Name = 'Disable Game Effects',
+			Function = function()
+				lightHold.releaseAll()
+			end,
+			Tooltip = "Switches off the game's own bloom, blur, color correction and sun rays so only yours show"
+		})
+
+		vape:Clean(function()
+			skyHold.releaseAll()
+			if ownSky then ownSky:Destroy() end
+			releaseLighting()
+		end)
+	end)
+	if not ok then
+		warn('[Vape] Skybox/Lighting failed to load: ' .. tostring(err))
+	end
+end
+
 -- KOBALT: the compiled game script predates the local src/ fixes, so run the full local build instead.
 if game.PlaceId == 116409709288055 then
 	local kobaltBuild = [==========[-- ===== base.lua =====
