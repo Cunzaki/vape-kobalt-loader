@@ -2055,6 +2055,31 @@ local function undergroundOrigin()
 	return Vector3.new(root.Position.X, surface - WallbangDepth.Value, root.Position.Z)
 end
 
+-- One decision for a pick, shared by the shot and the status line so the label is what the shot does.
+-- Wallbang on: the shot leaves from under the floor whenever that path is clear (cover or not), and
+-- also when the muzzle path is no better. Off, or no under-floor origin: the muzzle as the game built it.
+-- Returns dir, point, flight, state, shifted-origin (nil when the muzzle is used).
+local function planShot(origin, pick, stats)
+	local dir, point, flight = solveDirection(origin, pick.part, pick.frac, pick.entity, stats)
+	if not dir then return nil end
+	local state = arcState(origin, dir, flight, pick.entity, stats)
+		or lineState(origin, pick.part, pointOn(pick.entity, pick.part, pick.frac))
+	if Wallbang.Enabled then
+		local under = undergroundOrigin()
+		if under then
+			local d2, p2, f2 = solveDirection(under, pick.part, pick.frac, pick.entity, stats)
+			if d2 then
+				local s2 = arcState(under, d2, f2, pick.entity, stats)
+					or lineState(under, pick.part, pointOn(pick.entity, pick.part, pick.frac))
+				if s2 == 'clear' or state ~= 'clear' then
+					return d2, p2, f2, s2, under
+				end
+			end
+		end
+	end
+	return dir, point, flight, state, nil
+end
+
 -- Set by aimSolve, read by the WeaponFire / WeaponHit hooks further down. One shot's worth.
 local pendingShot
 
@@ -2096,30 +2121,11 @@ local function aimSolve(camDir)
 	--   * blocked -- known cover in the way. That is a fact rather than a blind spot, so it stays the
 	--     user's choice through Visible Only, as before.
 	local stats = weaponStats()
-	local dir, point, flight = solveDirection(origin, pick.part, pick.frac, pick.entity, stats)
+	local dir, point, _, state, shifted = planShot(origin, pick, stats)
 	if not dir then return nil end
-
-	local state = arcState(origin, dir, flight, pick.entity, stats)
-		or lineState(origin, pick.part, pointOn(pick.entity, pick.part, pick.frac))
 	if state == 'unverified' then return nil end
-
-	-- Cover on the muzzle line: try the same target from under the floor. Taken only when that arc is
-	-- provably clear, so a shot never moves for nothing.
-	local shifted
-	if state == 'blocked' and Wallbang.Enabled then
-		local under = undergroundOrigin()
-		if under then
-			local d2, p2, f2 = solveDirection(under, pick.part, pick.frac, pick.entity, stats)
-			if d2 then
-				local s2 = arcState(under, d2, f2, pick.entity, stats)
-					or lineState(under, pick.part, pointOn(pick.entity, pick.part, pick.frac))
-				if s2 == 'clear' then
-					dir, point, shifted, state = d2, p2, under, s2
-				end
-			end
-		end
-	end
-	if state == 'blocked' and VisibleOnly.Enabled then return nil end
+	-- Wallbang exists to shoot targets cover hides, so it is not held to Visible Only.
+	if state == 'blocked' and VisibleOnly.Enabled and not Wallbang.Enabled then return nil end
 
 	currentTarget, currentPoint, currentDist = pick.entity, point, pick.dist
 	targetinfo.Targets[pick.entity] = os.clock() + 1
@@ -2476,7 +2482,7 @@ local function visibilityState()
 	local ent = pick.entity
 	if not (ent.Character and ent.Character.Parent) then return nil end
 	local state = pick.shot or lineState(pick.origin, pick.part, pointOn(ent, pick.part, pick.frac))
-	if state == 'clear' then return 'VISIBLE', CLEAR_COLOUR end
+	if state == 'clear' then return pick.wall and 'WALLBANG' or 'VISIBLE', CLEAR_COLOUR end
 	if state == 'unverified' then return 'NO DATA', WARN_COLOUR end
 	return 'NO LINE', BLOCKED_COLOUR
 end
@@ -2599,8 +2605,8 @@ local function liveScan(camera)
 	pick.stickyOnly = pick.stickyOnly == true
 	livePick = pick
 	local stats = weaponStats()
-	local dir, point, flight = solveDirection(origin, pick.part, pick.frac, pick.entity, stats)
-	pick.shot = arcState(origin, dir, flight, pick.entity, stats)
+	local dir, point, _, state, shifted = planShot(origin, pick, stats)
+	pick.shot, pick.wall = state, shifted ~= nil
 	currentTarget, currentPoint, currentDist = pick.entity, point or pointOn(pick.entity, pick.part, pick.frac), pick.dist
 end
 
@@ -2928,7 +2934,7 @@ VisibleOnly = SilentAim:CreateToggle({
 })
 Wallbang = SilentAim:CreateToggle({
 	Name = 'Wallbang',
-	Tooltip = 'When cover blocks the shot, fires it from a bullet origin under the terrain below you, rising to the target. Only used when that path is clear. The server sees an origin below your position, so keep Depth small'
+	Tooltip = 'Fires every shot from a bullet origin under the terrain below you, rising to the target, so cover on the floor is not in the way. Not held to Visible Only. The server sees an origin below your position, so keep Depth small'
 })
 WallbangDepth = SilentAim:CreateSlider({
 	Name = 'Wallbang Depth',
@@ -2992,7 +2998,7 @@ StatusText = SilentAim:CreateToggle({
 	Name = 'Status Text',
 	Default = true,
 	Function = syncDrawings,
-	Tooltip = 'Shows VISIBLE, NO LINE, or NO DATA (far geometry not streamed yet) under the circle for the locked target'
+	Tooltip = 'Shows VISIBLE, WALLBANG (clear from under the floor), NO LINE, or NO DATA (far geometry not streamed yet) under the circle for the locked target'
 })
 Marker = SilentAim:CreateToggle({
 	Name = 'Target Marker',
