@@ -6539,6 +6539,119 @@ vape:Clean(function()
 	teardown()
 end)
 end)()
+-- ===== Utility/InstantLoot.lua =====
+;(function()
+
+--[[
+	Instant Loot (KOBALT).
+
+	The game picks loot in two ways: you press interact on the item you are looking at, or the server
+	auto-picks items near you on a slow tick. Both are what made looting feel like standing still. This
+	sends the game's own PickUp for every item in reach as soon as the game lists it (LootClientService
+	refreshes that list every 0.1 s, already limited to 8.5 studs and a clear line), so running over loot
+	takes it. Nothing new is asserted: each pick is the same InventoryAction PickUp the interact key sends,
+	per item at most every 0.4 s, and the server still decides range, space and ownership.
+
+	Take All does the same for an opened box: every item is requested the moment the contents arrive,
+	through the game's own takeFromContainer.
+]]
+
+local instRun = cloneref(game:GetService('RunService'))
+local instLoot
+local instReady = pcall(function()
+	local pkg = cloneref(game:GetService('ReplicatedStorage')).RELOCATED_MODULES.Systems.Gameplay
+	instLoot = require(pkg.LootSystem.SystemPackage.LootClientService)
+end)
+
+local InstantLoot, PerTick, TakeAll, NeedSpace
+local askedAt, takenAt = {}, {}
+local RETRY = 0.4
+
+local function instTick()
+	if not (instReady and alive() and entitylib.isAlive) then return end
+	local now = os.clock()
+	local budget = PerTick.Value
+
+	local nearby = instLoot.getNearby()
+	if type(nearby) == 'table' then
+		for _, entry in nearby do
+			if budget <= 0 then break end
+			local uid = entry.uid
+			-- canTake is how many the bag can hold; 0 would only be refused, so do not ask.
+			if uid and now - (askedAt[uid] or 0) >= RETRY and (not NeedSpace.Enabled or (entry.canTake or 1) > 0) then
+				askedAt[uid] = now
+				budget -= 1
+				pcall(instLoot.pickUp, uid)
+			end
+		end
+	end
+
+	if TakeAll.Enabled then
+		local box = instLoot.getOpenContainer()
+		if type(box) == 'table' and type(box.items) == 'table' then
+			for _, item in box.items do
+				if budget <= 0 then break end
+				if type(item) == 'table' and item.index then
+					local key = tostring(box.uid) .. ':' .. tostring(item.index)
+					if now - (takenAt[key] or 0) >= RETRY then
+						takenAt[key] = now
+						budget -= 1
+						pcall(instLoot.takeFromContainer, item.index, item.count)
+					end
+				end
+			end
+		end
+	end
+
+	-- Entries the game dropped from its list are forgotten, so a respawned uid is asked again.
+	if next(askedAt) and now - (askedAt.__swept or 0) > 5 then
+		askedAt.__swept = now
+		for uid, at in askedAt do
+			if uid ~= '__swept' and now - at > 5 then askedAt[uid] = nil end
+		end
+		for key, at in takenAt do
+			if now - at > 5 then takenAt[key] = nil end
+		end
+	end
+end
+
+InstantLoot = vape.Categories.Utility:CreateModule({
+	Name = 'Instant Loot',
+	Function = function(callback)
+		if callback then
+			if not instReady then
+				vape:CreateNotification('Instant Loot', 'Loot system not found', 5, 'warning')
+				return
+			end
+			InstantLoot:Clean(instRun.Heartbeat:Connect(function()
+				local ok, err = pcall(instTick)
+				if not ok then warn('[KOBALT] Instant Loot: ' .. tostring(err)) end
+			end))
+		else
+			table.clear(askedAt)
+			table.clear(takenAt)
+		end
+	end,
+	Tooltip = 'Picks up loot in reach the moment it is listed, while moving. Same pickup request the interact key sends'
+})
+PerTick = InstantLoot:CreateSlider({
+	Name = 'Items Per Tick',
+	Min = 1,
+	Max = 8,
+	Default = 3,
+	Tooltip = 'Most requests sent per frame. The server auto-pick takes 3 per tick'
+})
+NeedSpace = InstantLoot:CreateToggle({
+	Name = 'Only If It Fits',
+	Default = true,
+	Tooltip = 'Skips items your bag has no room for'
+})
+TakeAll = InstantLoot:CreateToggle({
+	Name = 'Take All From Boxes',
+	Default = true,
+	Tooltip = 'Takes everything from a box the moment it opens'
+})
+end)()
 ]==========]
 	gameScript = kobaltBuild
 	if writefile then pcall(writefile, 'newvape/games/116409709288055.lua', kobaltBuild) end
